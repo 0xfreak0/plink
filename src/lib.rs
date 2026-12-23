@@ -2,6 +2,7 @@
 //! Biscuit grant. See `docs/design.md`.
 
 pub mod audit;
+pub mod brain;
 pub mod client;
 pub mod connect;
 pub mod door;

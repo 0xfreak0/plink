@@ -77,6 +77,10 @@ impl World {
             brain_timeout: Duration::from_secs(30),
             max_result: plink::lines::MAX_RESULT,
             max_request: plink::lines::MAX_REQUEST,
+            sandbox: plink::brain::Sandbox {
+                unsandboxed: true,
+                ..Default::default()
+            },
         })
         .unwrap();
         let terms = Terms {

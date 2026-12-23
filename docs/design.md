@@ -443,7 +443,7 @@ building, and it is a narrower case than the earlier note made.
 
 ## 10. What is built
 
-One binary, about 6,000 lines, and 3,400 of tests.
+One binary, about 6,500 lines, and 3,500 of tests.
 
 1. `serve` and `connect` over iroh 1.7 with post-quantum required, no
    n0 lookup unless asked for, a relay given by address, an allow-list
@@ -473,6 +473,15 @@ One binary, about 6,000 lines, and 3,400 of tests.
    call and the media types of its content, as two more Biscuit checks
    against facts the gate states (`bytes`, `content_type`). A worker
    that does not know those facts fails such a grant closed.
+10. A sandbox for the worker's model, after QUOKKA's `brain.rs`: an
+    environment of four plain variables and what is named, an empty
+    directory, Landlock for which files can be opened, a seccomp filter
+    for the calls that change a file by name without opening it, and a
+    process group that is killed when the task ends. Without Landlock a
+    worker with a model refuses to start unless told
+    `--brain-unsandboxed`. The network is left open, because the model
+    has to reach its provider; so what the model can read, it can send.
+    Nothing bounds memory or processor time.
 
 How far each has been run:
 
@@ -490,6 +499,11 @@ How far each has been run:
   with the MCP Inspector's command line (2.20.0), which opened with the
   older `initialize` handshake, listed tools, called one and was
   refused another.
+- The sandbox: by automated tests on Linux 7.3, each with the same
+  script run unconfined as a control. One has a model that obeys what
+  it reads told to fetch a file by tool call and by `cat`: the grant
+  refuses the first and the sandbox the second. No real agent program
+  has been run inside it.
 - Files with a task: by automated tests, over iroh between processes
   on one machine, with a shell script standing in for a model that
   makes pictures. No model that makes pictures has been tried.
