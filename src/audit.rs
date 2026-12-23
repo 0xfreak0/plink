@@ -1,0 +1,33 @@
+//! The record each side keeps: one JSON object per line, appended before the
+//! side acts on it.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Map, Value};
+
+pub struct Audit(Mutex<File>);
+
+impl Audit {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        Ok(Self(Mutex::new(file)))
+    }
+
+    /// Appends `entry` with the time added. The line is on its way to disk
+    /// when this returns.
+    pub fn record(&self, mut entry: Map<String, Value>) -> io::Result<()> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        entry.insert("ts".into(), now.into());
+        let mut line = Value::Object(entry).to_string();
+        line.push('\n');
+        let mut file = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        file.write_all(line.as_bytes())?;
+        file.flush()
+    }
+}
