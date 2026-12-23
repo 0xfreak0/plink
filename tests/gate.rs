@@ -92,6 +92,16 @@ impl Worker {
 }
 
 fn open(dir: &Path, owner: &PrivateKey, id: &str, brain: Option<&str>) -> Arc<Gate> {
+    open_taking(dir, owner, id, brain, plink::lines::MAX_REQUEST)
+}
+
+fn open_taking(
+    dir: &Path,
+    owner: &PrivateKey,
+    id: &str,
+    brain: Option<&str>,
+    max_request: usize,
+) -> Arc<Gate> {
     let files = dir.join("files");
     Gate::open(Config {
         dir: dir.join("state"),
@@ -106,6 +116,7 @@ fn open(dir: &Path, owner: &PrivateKey, id: &str, brain: Option<&str>) -> Arc<Ga
         brain: brain.map(|script| vec!["sh".to_owned(), "-c".to_owned(), script.to_owned()]),
         brain_timeout: Duration::from_secs(30),
         max_result: plink::lines::MAX_RESULT,
+        max_request,
     })
     .unwrap()
 }
@@ -845,4 +856,240 @@ async fn a_request_over_the_limit_is_refused_and_the_next_one_is_served() {
         )
         .await;
     assert_eq!(reply["result"]["content"][0]["text"], "still here");
+}
+
+// ---------------------------------------------------------------------
+// A task with files: a prompt and a picture in, a picture back
+
+/// A one-pixel PNG.
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+fn image(media: &str, data: &str) -> Value {
+    json!({"type": "image", "mimeType": media, "data": data})
+}
+
+/// A stand-in for a model that makes pictures: it says what it was asked
+/// and what it was handed, and leaves a picture to be sent back.
+const PAINTER: &str = r#"
+read -r prompt
+echo "asked: $prompt"
+echo "handed: $(ls in | tr '\n' ' ')"
+echo "here: $(ls | tr '\n' ' ')"
+cp in/01.png out/picture.png 2>/dev/null
+[ -f in/02.txt ] && cp in/02.txt out/notes.txt
+ln -s /etc/passwd out/passwd.txt
+echo hidden > out/.hidden
+true
+"#;
+
+async fn task(worker: &Worker, caller: &Agent, token: &str, arguments: Value) -> Value {
+    worker
+        .gate
+        .call_once(&caller.id, token, "task", arguments)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_task_takes_a_prompt_and_a_picture_and_sends_a_picture_back() {
+    let worker = Worker::new(Some(PAINTER));
+    let caller = agent();
+    let token = worker.grant(&caller, tools(&["task"]));
+    let earlier = json!({"type": "resource", "resource": {"uri": "chat://1", "mimeType": "text/plain", "text": "what we said before"}});
+    let arguments =
+        json!({"prompt": "make it brighter", "content": [image("image/png", PNG), earlier]});
+    let result = task(&worker, &caller, &token, arguments).await;
+
+    assert_eq!(result["isError"], false, "{result}");
+    let content = result["content"].as_array().unwrap();
+    let said = content[0]["text"].as_str().unwrap();
+    assert!(said.contains("asked: make it brighter"), "{said}");
+    // The gate names the files; the caller does not.
+    assert!(said.contains("handed: 01.png 02.txt"), "{said}");
+    assert!(
+        said.contains("here: in out"),
+        "the model starts in a directory of its own: {said}"
+    );
+    // The picture comes back as a picture, the same bytes.
+    assert_eq!(content[1]["resource"]["text"], "what we said before");
+    assert_eq!(content[2], image("image/png", PNG));
+    // A link out of the directory is not followed, and nothing else rides along.
+    assert_eq!(content.len(), 3, "{result}");
+    assert!(!result.to_string().contains("root:"));
+
+    // The record says which file it was without keeping a copy.
+    let big = "A".repeat(8000);
+    let arguments = json!({"prompt": "x", "content": [{"type": "text", "text": big}]});
+    task(&worker, &caller, &token, arguments).await;
+    let record = worker.record();
+    assert!(
+        !record.contains(&big) && record.contains("<8000 bytes, sha256 "),
+        "{record}"
+    );
+}
+
+#[tokio::test]
+async fn a_grant_bounds_what_a_task_may_be_handed() {
+    let worker = Worker::new(Some(PAINTER));
+    let caller = agent();
+    let terms = Terms {
+        max_bytes: Some(2000),
+        content: vec![("task".into(), vec!["image/png".into(), "text/plain".into()])],
+        calls: Some(2),
+        ..tools(&["task"])
+    };
+    let token = worker.grant(&caller, terms);
+    let refused = |result: &Value| {
+        let text = result["content"][0]["text"].as_str().unwrap().to_owned();
+        assert!(
+            result["isError"] == true && text.starts_with("REFUSED"),
+            "{result}"
+        );
+        text
+    };
+    let with = |blocks: Value| json!({"prompt": "p", "content": blocks});
+
+    // Too much, of an allowed type.
+    let padding = json!({"type": "text", "text": "x".repeat(3000)});
+    let why = refused(
+        &task(
+            &worker,
+            &caller,
+            &token,
+            with(json!([image("image/png", PNG), padding])),
+        )
+        .await,
+    );
+    assert!(why.contains("bytes"), "{why}");
+    // A type the grant does not name.
+    let jpeg = "/9j/4AAQSkZJRgABAQ==";
+    refused(
+        &task(
+            &worker,
+            &caller,
+            &token,
+            with(json!([image("image/jpeg", jpeg)])),
+        )
+        .await,
+    );
+    // The same bytes under an allowed name.
+    let why = refused(
+        &task(
+            &worker,
+            &caller,
+            &token,
+            with(json!([image("image/png", jpeg)])),
+        )
+        .await,
+    );
+    assert!(why.contains("says it is image/png and is not"), "{why}");
+    // A resource of another type, and things that are not content blocks.
+    let pdf = json!({"type": "resource", "resource": {"uri": "x", "mimeType": "application/pdf", "blob": "JVBERi0xLjQ="}});
+    refused(&task(&worker, &caller, &token, with(json!([pdf]))).await);
+    refused(
+        &task(
+            &worker,
+            &caller,
+            &token,
+            with(json!([{"type": "tool_use"}])),
+        )
+        .await,
+    );
+    refused(&task(&worker, &caller, &token, with(json!("not a list"))).await);
+    refused(
+        &task(
+            &worker,
+            &caller,
+            &token,
+            with(json!([image("image/png", "not base64!")])),
+        )
+        .await,
+    );
+    assert!(
+        !worker.record().contains("\"allowed\""),
+        "none of those reached the model"
+    );
+
+    // Within the limits it runs, and each run is charged.
+    for _ in 0..2 {
+        let result = task(
+            &worker,
+            &caller,
+            &token,
+            with(json!([image("image/png", PNG)])),
+        )
+        .await;
+        assert_eq!(result["content"][1], image("image/png", PNG), "{result}");
+    }
+    let why = refused(&task(&worker, &caller, &token, with(json!([]))).await);
+    assert!(
+        why.contains("spent"),
+        "the budget of calls still binds: {why}"
+    );
+
+    // A holder who narrows the grant can only lower the limit.
+    let narrower = grant::narrow(
+        &token,
+        &Terms {
+            max_bytes: Some(100),
+            ..Terms::default()
+        },
+    )
+    .unwrap();
+    let looser = grant::narrow(
+        &narrower,
+        &Terms {
+            max_bytes: Some(1 << 30),
+            ..Terms::default()
+        },
+    )
+    .unwrap();
+    let why = refused(
+        &task(
+            &worker,
+            &caller,
+            &looser,
+            with(json!([image("image/png", PNG)])),
+        )
+        .await,
+    );
+    assert!(why.contains("bytes"), "{why}");
+}
+
+#[tokio::test]
+async fn a_worker_can_take_smaller_requests_than_the_default() {
+    let dir = TempDir::new().unwrap();
+    let owner = PrivateKey::new();
+    let me = agent();
+    let caller = agent();
+    fs::create_dir(dir.path().join("files")).unwrap();
+    let gate = open_taking(dir.path(), &owner, &me.id, None, 4096);
+    let holder = Holder::of_endpoint(&caller.id).unwrap();
+    let token = grant::issue(&owner, &holder, &tools(&["echo"])).unwrap();
+    let (near, far) = tokio::io::duplex(1 << 16);
+    let (far_read, far_write) = tokio::io::split(far);
+    tokio::spawn(gate.clone().session(caller.id.clone(), far_read, far_write));
+    let (read, mut write) = tokio::io::split(near);
+    let mut read = BufReader::new(read);
+    let mut ask = async |text: String| {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "echo", "arguments": {"text": text}, "_meta": {GRANT_META: token}}});
+        write_line(&mut write, &request.to_string()).await.unwrap();
+        let line = read_line(&mut read, &mut Vec::new(), 1 << 20)
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let reply = ask("x".repeat(5000)).await;
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("longer than 4096 bytes"),
+        "{reply}"
+    );
+    assert_eq!(
+        ask("small".into()).await["result"]["content"][0]["text"],
+        "small"
+    );
 }

@@ -24,9 +24,9 @@ use tokio::task::JoinHandle;
 
 use crate::audit::Audit;
 use crate::client::Remote;
-use crate::grant::{Call, Grant};
+use crate::grant::{Block, Call, Grant, content_blocks};
 use crate::ledger::{self, Ledger};
-use crate::lines::{MAX_REQUEST, read_line, too_long, write_line};
+use crate::lines::{MAX_BRAIN_REQUEST, read_line, too_long, write_line};
 use crate::server::text_result;
 use crate::{GRANT_META, PEER_META, strict};
 
@@ -36,6 +36,9 @@ const PASSED: [&str; 4] = ["initialize", "ping", "server/discover", "tools/list"
 const CACHE: usize = 256;
 /// Most text taken from a worker's model as the answer to a task.
 const MAX_ANSWER: u64 = 1 << 20;
+/// The most a model's files may come to. As text they grow by a third,
+/// and must still fit in an answer.
+const MAX_TASK_OUT: usize = 16 << 20;
 /// JSON-RPC error code for a request the gate refuses outright.
 const REFUSED: i64 = -32001;
 
@@ -53,6 +56,8 @@ pub struct Config {
     pub brain_timeout: Duration,
     /// Longest answer taken from the server behind the gate.
     pub max_result: usize,
+    /// Longest request taken from a caller.
+    pub max_request: usize,
 }
 
 pub struct Gate {
@@ -92,7 +97,7 @@ enum Event {
     },
     BrainDone {
         task: u64,
-        result: Result<String, String>,
+        result: Result<Vec<Value>, String>,
     },
 }
 
@@ -266,7 +271,7 @@ impl Gate {
         let _caller = StopOnDrop(pump(
             reader,
             events.clone(),
-            MAX_REQUEST,
+            self.config.max_request,
             Event::Caller,
             || Some(Event::TooLong(Origin::Caller)),
         ));
@@ -367,10 +372,15 @@ fn task_tool() -> Value {
     json!({
         "name": "task",
         "description": "Hands a whole task to this worker's own model. The model may use \
-                        only the tools your grant covers, and its calls count against your budget.",
+                        only the tools your grant covers, and its calls count against your budget. \
+                        Files and earlier conversation go in \"content\" as MCP content blocks \
+                        (text, image, audio, resource); files the model makes come back the same way.",
         "inputSchema": {
             "type": "object",
-            "properties": {"prompt": {"type": "string"}},
+            "properties": {
+                "prompt": {"type": "string"},
+                "content": {"type": "array", "items": {"type": "object"}},
+            },
             "required": ["prompt"],
         },
     })
@@ -397,7 +407,11 @@ impl<W: AsyncWrite + Unpin> Session<W> {
                 Event::Caller(Some(line)) => self.request(Origin::Caller, &line).await?,
                 Event::Caller(None) => self.caller_open = false,
                 Event::TooLong(origin) => {
-                    let why = format!("REFUSED: a request longer than {MAX_REQUEST} bytes");
+                    let max = match origin {
+                        Origin::Caller => self.gate.config.max_request,
+                        Origin::Brain { .. } => MAX_BRAIN_REQUEST,
+                    };
+                    let why = format!("REFUSED: a request longer than {max} bytes");
                     self.error(&origin, Value::Null, -32600, &why).await?
                 }
                 Event::Server(Some(line)) => self.answer(&line).await?,
@@ -560,13 +574,25 @@ impl<W: AsyncWrite + Unpin> Session<W> {
         let brain = self.gate.config.brain.clone().filter(|_| tool == "task");
         let prompt = arguments["prompt"].as_str();
 
+        let mut blocks = Vec::new();
         let verdict = if brain.is_some() && origin != Origin::Caller {
             Err("a task cannot start another task".to_owned())
         } else if brain.is_some() && prompt.is_none() {
             Err("task needs a string \"prompt\"".to_owned())
         } else {
-            self.gate
-                .decide(&self.peer, token.as_deref(), Some(&tool), &arguments)
+            let verdict = self
+                .gate
+                .decide(&self.peer, token.as_deref(), Some(&tool), &arguments);
+            match (&verdict, &brain) {
+                (Ok(_), Some(_)) => match content_blocks(&arguments) {
+                    Ok(read) => {
+                        blocks = read;
+                        verdict
+                    }
+                    Err(why) => Err(why),
+                },
+                _ => verdict,
+            }
         };
         let call = Some((tool.as_str(), &arguments));
         match self
@@ -580,7 +606,7 @@ impl<W: AsyncWrite + Unpin> Session<W> {
             }
             Ok(_) => match (brain, prompt) {
                 (Some(brain), Some(prompt)) => {
-                    self.start_task(id, token, brain, prompt.to_owned());
+                    self.start_task(id, token, brain, prompt.to_owned(), blocks);
                     Ok(())
                 }
                 _ => {
@@ -697,13 +723,20 @@ impl<W: AsyncWrite + Unpin> Session<W> {
         Ok(())
     }
 
-    fn start_task(&mut self, id: Value, token: Option<String>, brain: Vec<String>, prompt: String) {
+    fn start_task(
+        &mut self,
+        id: Value,
+        token: Option<String>,
+        brain: Vec<String>,
+        prompt: String,
+        blocks: Vec<Block>,
+    ) {
         self.next += 1;
         let task = self.next;
         let limit = self.gate.config.brain_timeout;
         let events = self.events.clone();
         let run = tokio::spawn(async move {
-            let result = brain_run(task, &brain, &prompt, limit, &events)
+            let result = brain_run(task, &brain, &prompt, blocks, limit, &events)
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = events.send(Event::BrainDone { task, result }).await;
@@ -720,12 +753,12 @@ impl<W: AsyncWrite + Unpin> Session<W> {
         );
     }
 
-    async fn finish_task(&mut self, task: u64, result: Result<String, String>) -> Result<()> {
+    async fn finish_task(&mut self, task: u64, result: Result<Vec<Value>, String>) -> Result<()> {
         let Some(task) = self.tasks.remove(&task) else {
             return Ok(());
         };
         let result = match result {
-            Ok(answer) => text_result(answer.trim_end(), false),
+            Ok(content) => json!({"content": content, "isError": false, "resultType": "complete"}),
             Err(why) => text_result(&format!("the task failed: {why}"), true),
         };
         self.reply(&Origin::Caller, task.id, result).await
@@ -750,22 +783,134 @@ impl Drop for Scratch {
     }
 }
 
+/// The file ending for a media type the caller sent. The name of a file
+/// is never the caller's to choose.
+fn ending(kind: &str) -> &'static str {
+    match kind {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "application/pdf" => "pdf",
+        "application/json" => "json",
+        "text/markdown" => "md",
+        "text/csv" => "csv",
+        "audio/wav" => "wav",
+        "audio/mpeg" => "mp3",
+        k if k.starts_with("text/") => "txt",
+        _ => "bin",
+    }
+}
+
+/// A file the model left to be sent back, as an MCP content block.
+fn block_of(name: &str, bytes: Vec<u8>) -> Value {
+    use base64::Engine;
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let ext = name
+        .rsplit_once('.')
+        .map_or("", |(_, e)| e)
+        .to_ascii_lowercase();
+    let (kind, media) = match ext.as_str() {
+        "png" => ("image", "image/png"),
+        "jpg" | "jpeg" => ("image", "image/jpeg"),
+        "gif" => ("image", "image/gif"),
+        "webp" => ("image", "image/webp"),
+        "wav" => ("audio", "audio/wav"),
+        "mp3" => ("audio", "audio/mpeg"),
+        "pdf" => ("resource", "application/pdf"),
+        "json" => ("resource", "application/json"),
+        "md" => ("resource", "text/markdown"),
+        "csv" => ("resource", "text/csv"),
+        "txt" => ("resource", "text/plain"),
+        _ => ("resource", "application/octet-stream"),
+    };
+    if kind != "resource" {
+        return json!({"type": kind, "mimeType": media, "data": b64(&bytes)});
+    }
+    let uri = format!("file:///out/{name}");
+    let resource = match String::from_utf8(bytes) {
+        Ok(text) if media != "application/pdf" => {
+            json!({"uri": uri, "mimeType": media, "text": text})
+        }
+        Ok(text) => json!({"uri": uri, "mimeType": media, "blob": b64(text.as_bytes())}),
+        Err(e) => json!({"uri": uri, "mimeType": media, "blob": b64(e.as_bytes())}),
+    };
+    json!({"type": "resource", "resource": resource})
+}
+
+/// The files the model left in `out`, in order of name. Only plain files
+/// with plain names count: a link is not followed.
+fn collect_out(out: &std::path::Path) -> Result<Vec<Value>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(out)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let plain = name.len() <= 100
+            && !name.starts_with('.')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        if plain && entry.path().symlink_metadata()?.is_file() {
+            names.push(name);
+        }
+    }
+    names.sort();
+    ensure!(names.len() <= 16, "the model left more than 16 files");
+    let mut total = 0;
+    let mut blocks = Vec::new();
+    for name in names {
+        let bytes = std::fs::read(out.join(&name))?;
+        total += bytes.len();
+        ensure!(
+            total <= MAX_TASK_OUT,
+            "the model left more than {MAX_TASK_OUT} bytes of files"
+        );
+        blocks.push(block_of(&name, bytes));
+    }
+    Ok(blocks)
+}
+
 /// Runs the worker's model on one task: the prompt on its standard input,
 /// its answer on its standard output, and `PLINK_MCP_SOCKET` naming a
 /// socket that speaks MCP and leads back to the gate.
+///
+/// The model starts in an empty directory of its own. What the caller
+/// attached is in `in/`, named by the gate; what the model leaves in
+/// `out/` goes back with its answer.
 async fn brain_run(
     task: u64,
     command: &[String],
     prompt: &str,
+    blocks: Vec<Block>,
     limit: Duration,
     events: &mpsc::Sender<Event>,
-) -> Result<String> {
+) -> Result<Vec<Value>> {
     let scratch = Scratch::new()?;
     let socket = scratch.0.join("mcp.sock");
     let listener = UnixListener::bind(&socket)?;
+    let work = scratch.0.join("work");
+    let out = work.join("out");
+    std::fs::create_dir_all(work.join("in"))?;
+    std::fs::create_dir(&out)?;
+    let mut prompt = prompt.to_owned();
+    if !blocks.is_empty() {
+        prompt.push_str("\n\nAttached, in the directory you start in:\n");
+    }
+    for (i, block) in blocks.iter().enumerate() {
+        let name = format!("in/{:02}.{}", i + 1, ending(&block.kind));
+        std::fs::write(work.join(&name), &block.bytes)?;
+        prompt.push_str(&format!(
+            "- {name} ({}, {} bytes)\n",
+            block.kind,
+            block.bytes.len()
+        ));
+    }
+    drop(blocks);
+    let prompt = prompt.as_str();
     let (program, args) = command.split_first().context("no brain command")?;
     let mut child = Command::new(program)
         .args(args)
+        .current_dir(&work)
         .env("PLINK_MCP_SOCKET", &socket)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -798,7 +943,7 @@ async fn brain_run(
             });
             let line = move |line| Event::Brain { task, conn, line };
             let long = move || Some(Event::TooLong(Origin::Brain { task, conn }));
-            pump(read, events.clone(), MAX_REQUEST, line, long);
+            pump(read, events.clone(), MAX_BRAIN_REQUEST, line, long);
         }
     };
     let work = async {
@@ -814,7 +959,9 @@ async fn brain_run(
         read.context("reading the model's answer")?;
         let status = child.wait().await?;
         ensure!(status.success(), "the worker's model stopped with {status}");
-        Ok(answer)
+        let mut content = vec![json!({"type": "text", "text": answer.trim_end()})];
+        content.extend(collect_out(&out)?);
+        Ok(content)
     };
     tokio::select! {
         done = tokio::time::timeout(limit, work) => {

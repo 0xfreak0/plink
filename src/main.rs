@@ -285,6 +285,11 @@ struct Serve {
     /// Seconds a delegated task may take.
     #[arg(long, default_value_t = 600)]
     brain_timeout: u64,
+    /// The largest request to take from a caller, in megabytes. It is
+    /// read whole before its grant is checked; lower it for a worker
+    /// that lets strangers connect.
+    #[arg(long, default_value_t = 16)]
+    max_request_mb: usize,
     /// A mailbox to collect tasks from, by ticket or endpoint ID. Each task
     /// letter is done once, under the grant it carries.
     #[arg(long, requires = "letters_grant")]
@@ -394,6 +399,14 @@ struct Limits {
     /// How many times the grant may be handed on.
     #[arg(long)]
     max_handoffs: Option<u64>,
+    /// The most bytes one call's arguments may come to, attachments
+    /// included.
+    #[arg(long)]
+    max_bytes: Option<u64>,
+    /// TOOL:TYPE,TYPE: the media types the tool's content blocks may be,
+    /// such as task:text/plain,image/png.
+    #[arg(long)]
+    content: Vec<String>,
 }
 
 /// An argument is named by JSON Pointer; a bare name means a top-level one.
@@ -421,8 +434,16 @@ impl Limits {
             calls: self.calls,
             expires: self.ttl.map(|s| SystemTime::now() + Duration::from_secs(s)),
             max_handoffs: self.max_handoffs,
+            max_bytes: self.max_bytes,
             ..Terms::default()
         };
+        for text in &self.content {
+            let (tool, types) = text
+                .split_once(':')
+                .with_context(|| format!("{text:?} is not TOOL:TYPE,TYPE"))?;
+            let types = types.split(',').map(str::to_owned).collect();
+            terms.content.push((tool.to_owned(), types));
+        }
         if let Some(worker) = &self.worker {
             terms.worker = Some(endpoint_id(worker)?.to_string());
         }
@@ -553,6 +574,7 @@ async fn serve(args: Serve) -> Result<()> {
             .map(|line| vec!["sh".to_owned(), "-c".to_owned(), line]),
         brain_timeout: Duration::from_secs(args.brain_timeout),
         max_result: args.reach.max_result(),
+        max_request: args.max_request_mb << 20,
     })?;
     let endpoint = net::endpoint(key, &reach, true).await?;
     let ticket = net::ticket(&endpoint, &reach).await?;

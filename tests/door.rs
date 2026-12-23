@@ -76,6 +76,7 @@ impl World {
                 .map(|script| vec!["sh".into(), "-c".into(), script]),
             brain_timeout: Duration::from_secs(30),
             max_result: plink::lines::MAX_RESULT,
+            max_request: plink::lines::MAX_REQUEST,
         })
         .unwrap();
         let terms = Terms {
@@ -332,7 +333,7 @@ async fn the_door_speaks_mcp_over_http_and_nothing_looser() {
     let huge = request(
         4,
         "tools/call",
-        json!({"name": "echo", "arguments": {"text": "x".repeat(1 << 20)}}),
+        json!({"name": "echo", "arguments": {"text": "x".repeat(plink::lines::MAX_REQUEST)}}),
     );
     assert_eq!(w.post(&huge).await.status(), StatusCode::PAYLOAD_TOO_LARGE);
 

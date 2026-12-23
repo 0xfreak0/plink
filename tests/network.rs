@@ -497,3 +497,116 @@ fn a_large_answer_crosses_iroh_and_a_caller_can_cap_what_it_takes() {
     assert!(!out.status.success() && out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("longer than the limit"));
 }
+
+/// The demonstration: one agent hands another a prompt and a picture, and
+/// gets a picture back, over iroh, under a grant that bounds what may be
+/// handed over.
+#[test]
+fn a_prompt_and_a_picture_go_out_and_a_picture_comes_back() {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let s = setup();
+    // A stand-in for a model that makes pictures: it sends back what it
+    // was handed, turned end for end after the PNG signature.
+    let painter = r#"read -r prompt; echo "painted: $prompt"; { head -c 8 in/01.png; tail -c +9 in/01.png | rev; } > out/picture.png"#;
+    let worker = serve_with(
+        &s.dir.path().join("worker"),
+        &s.owner,
+        &["--allow", &s.caller, "--brain", painter],
+        &[PLINK, "toolbox"],
+    );
+    let limits = [
+        "--tool",
+        "task",
+        "--calls",
+        "2",
+        "--max-bytes",
+        "600000",
+        "--content",
+        "task:image/png",
+    ];
+    let grant = s.grant(&s.caller, &worker.id, &limits);
+
+    // 300 kB with a PNG's first bytes: far over the megabyte a line once held
+    // when sent three times, and enough to cross several QUIC packets.
+    let mut picture = b"\x89PNG\r\n\x1a\n".to_vec();
+    picture.extend((0..300_000u32).map(|i| b'a' + (i % 23) as u8));
+    let block = |bytes: &[u8], media: &str| json!({"type": "image", "mimeType": media, "data": b64.encode(bytes)});
+    let hand = |id, blocks: Value| {
+        call(
+            id,
+            "task",
+            json!({"prompt": "a sunset over water", "content": blocks}),
+        )
+    };
+    let requests = [
+        hand(1, json!([block(&picture, "image/png")])),
+        // Two pictures come to more than the grant lets one call carry.
+        hand(
+            2,
+            json!([block(&picture, "image/png"), block(&picture, "image/png")]),
+        ),
+        // Not a type the grant names.
+        hand(
+            3,
+            json!([block(b"\xff\xd8\xff\xe0 not really", "image/jpeg")]),
+        ),
+        hand(4, json!([block(&picture, "image/png")])),
+        // The budget of two calls is spent.
+        hand(5, json!([block(&picture, "image/png")])),
+    ];
+    let out = connect(
+        &s.dir.path().join("caller"),
+        &worker.ticket,
+        &grant,
+        &requests,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got = replies(&out);
+    assert_eq!(got.len(), 5);
+    let by_id = |id: u64| got.iter().find(|r| r["id"] == id).unwrap();
+    for id in [1, 4] {
+        let content = &by_id(id)["result"]["content"];
+        assert_eq!(content[0]["text"], "painted: a sunset over water");
+        assert_eq!(content[1]["mimeType"], "image/png");
+        let back = b64.decode(content[1]["data"].as_str().unwrap()).unwrap();
+        assert!(back.len() >= picture.len() && back.starts_with(b"\x89PNG") && back != picture);
+    }
+    for id in [2, 3, 5] {
+        let text = by_id(id)["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("REFUSED"), "{id}: {text}");
+    }
+
+    // More than the worker will read at all: told so, and still served after.
+    let small = serve_with(
+        &s.dir.path().join("small"),
+        &s.owner,
+        &["--allow", &s.caller, "--max-request-mb", "1"],
+        &[PLINK, "toolbox"],
+    );
+    let grant = s.grant(&s.caller, &small.id, &["--tool", "echo"]);
+    let requests = [
+        call(1, "echo", json!({"text": "x".repeat(1_100_000)})),
+        call(2, "echo", json!({"text": "after"})),
+    ];
+    let out = connect(
+        &s.dir.path().join("caller"),
+        &small.ticket,
+        &grant,
+        &requests,
+    );
+    let replies = replies(&out);
+    assert!(
+        replies[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("longer than 1048576 bytes"),
+        "{}",
+        replies[0]
+    );
+    assert_eq!(replies[1]["result"]["content"][0]["text"], "after");
+}

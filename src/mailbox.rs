@@ -18,6 +18,8 @@ use crate::server::Tools;
 const BATCH: usize = 8;
 /// Letters one recipient may have waiting.
 const MAX_WAITING: usize = 100;
+/// The most bytes of letters kept for one agent.
+const MAX_HELD: usize = 24 << 20;
 /// Letters one sender may have waiting for one recipient.
 const MAX_FROM_ONE: usize = 10;
 /// How long an uncollected letter is kept.
@@ -90,7 +92,12 @@ impl Mailbox {
             return Err(format!("a letter may be at most {MAX_LETTER} bytes"));
         }
         let waiting = self.waiting(to)?;
-        if waiting.len() >= MAX_WAITING {
+        // Everything waiting is handed over in one answer.
+        let held: usize = waiting
+            .iter()
+            .map(|(_, l)| l["letter"].as_str().map_or(0, str::len))
+            .sum();
+        if waiting.len() >= MAX_WAITING || held + letter.len() > MAX_HELD {
             return Err("that mailbox is full".to_owned());
         }
         if waiting.iter().filter(|(_, l)| l["from"] == from).count() >= MAX_FROM_ONE {
