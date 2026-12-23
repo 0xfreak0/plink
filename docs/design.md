@@ -443,7 +443,7 @@ building, and it is a narrower case than the earlier note made.
 
 ## 10. What is built
 
-One binary, about 4,500 lines, and 2,300 of tests.
+One binary, about 5,700 lines, and 3,000 of tests.
 
 1. `serve` and `connect` over iroh 1.7 with post-quantum required, no
    n0 lookup unless asked for, a relay given by address, an allow-list
@@ -461,6 +461,10 @@ One binary, about 4,500 lines, and 2,300 of tests.
    an assistant that can only reach an HTTPS address. Bearer keys kept
    as digests; one conversation with the worker per key; a request is
    answered with one JSON object; closing the connection cancels it.
+8. OAuth on the door, as the MCP authorization spec lays it out: the two
+   metadata documents, dynamic client registration, the authorization
+   code grant with PKCE, refresh. The owner approves with a one-time
+   pairing code from the command line.
 
 How far each has been run:
 
@@ -478,6 +482,12 @@ How far each has been run:
   with the MCP Inspector's command line (2.20.0), which opened with the
   older `initialize` handshake, listed tools, called one and was
   refused another.
+- The door's OAuth: by automated tests that play a client and several
+  attackers over HTTP, and once by hand with the MCP TypeScript SDK's
+  client (1.32.3), which was refused, found the metadata, registered,
+  was sent to the page, exchanged its code, listed tools and called
+  one. After `unpair` the same client was refused; it raised an error
+  and did not start a new sign-in.
 - Not at all: two machines, any NAT, a real model as the worker's
   brain, a stock MCP client driving `plink connect`, a hosted assistant
   at the door, a TLS proxy in front of it.
@@ -538,9 +548,65 @@ a home router that is not Linux's, and a carrier-grade NAT.
    the one place the design steps down from what the rest holds to:
    encryption ends at the door, the assistant's operator reads
    everything, and the assistant proves itself with a secret that can
-   be copied. OAuth, which lets the assistant's owner sign in instead
-   of pasting a key, is not built. The door does not terminate TLS; a
-   reverse proxy does.
+   be copied. The door does not terminate TLS; a reverse proxy does.
+
+6. **The door is its own OAuth authorization server, and the owner's
+   yes is a pairing code.** The Gemini app's custom apps take no pasted
+   key, only OAuth, so without this Gemini could not come in at all.
+
+   *Why not a gateway that exists.* agentgateway, the largest open MCP
+   gateway, is by its own documentation an OAuth resource server: it
+   checks tokens that an authorization server you also run (Keycloak,
+   Auth0, authentik, Okta, Entra) has issued. Putting it in front
+   would add two services for one owner and still leave the door, which
+   is what turns an HTTP request into a plink call under a grant. The
+   door stays, and answers OAuth itself.
+
+   *What is borrowed.* The grant, PKCE, redirect matching, client
+   authentication and the error answers are `oxide-auth` 0.6, the
+   established Rust server library. It is fit for that much and no
+   more: it has no dynamic registration, no metadata documents, no
+   resource indicators and no issuer parameter, and its last release
+   was in June 2024. Those four are written here, in `src/oauth.rs`;
+   none is cryptography. Tokens, codes and client secrets are random
+   strings, kept as SHA-256 digests like the bearer keys. Nothing is
+   signed, so there is no JWT and no key to rotate; a token means
+   something only to the door that stored its digest, which is also
+   how it is bound to this door and no other.
+
+   *The owner's yes.* One owner means there is nobody to log in as.
+   `plink door pair LABEL` prints a code of 80 random bits that works
+   once, for ten minutes; typed into the door's page it lets the
+   client that sent the browser there act as LABEL.
+
+   *What an attacker can do.*
+   - A stranger can register clients and open the page. Registration
+     is bounded at 64 clients, and one that holds tokens is never
+     pushed out to make room.
+   - A stranger can send the owner a link to the page for the
+     stranger's own client. It gets them in only if the owner then
+     makes a code and types it. The page names the address the browser
+     will be sent back to; the client's name is the client's own claim
+     and the page says so.
+   - A code seen in the browser on its way back is useless without the
+     PKCE verifier, and to any client but the one that asked.
+   - A redirect address is matched as text against what the client
+     registered, and must be https or this machine, so the door cannot
+     be used to bounce a browser elsewhere.
+   - A page on another site cannot post the form: the door checks
+     `Origin`, and forbids being framed.
+   - Whoever steals an access token has an hour; whoever steals a
+     refresh token has until the real client next refreshes and finds
+     its own spent, which nobody is told about. `unpair` ends both.
+   - Whoever can read the door's directory gets digests, not tokens.
+     Whoever can write it is the owner.
+
+   *Left out.* Client ID Metadata Documents, which the 2026-07-28 spec
+   prefers and beside which it calls dynamic registration deprecated:
+   serving them means the door fetching an address a stranger names.
+   Step-up scopes: there is one scope, and what a token may do is its
+   grant. Reuse of a spent refresh token does not revoke the rest of
+   that client's tokens.
 
 ## Sources
 

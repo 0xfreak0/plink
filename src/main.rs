@@ -111,10 +111,35 @@ enum DoorCommand {
         /// Seconds one request may take.
         #[arg(long, default_value_t = 600)]
         timeout: u64,
+        /// Where the outside world reaches the door, as the proxy in
+        /// front of it is addressed: https://door.example.com. With it
+        /// the door also lets an assistant in by OAuth; see `door pair`.
+        #[arg(long)]
+        public_url: Option<String>,
     },
     /// Manage the bearer keys that let an assistant use the door.
     #[command(subcommand)]
     Key(DoorKeyCommand),
+    /// Print a code that lets one assistant in by OAuth. Type it into the
+    /// door's page when the assistant sends you there. It works once,
+    /// for ten minutes.
+    Pair {
+        label: String,
+        #[command(flatten)]
+        home: Home,
+    },
+    /// Take away everything an assistant got by pairing under this label.
+    /// It is refused from the next request on.
+    Unpair {
+        label: String,
+        #[command(flatten)]
+        home: Home,
+    },
+    /// List the labels that are paired.
+    Paired {
+        #[command(flatten)]
+        home: Home,
+    },
 }
 
 #[derive(Subcommand)]
@@ -661,7 +686,22 @@ fn worker_and_grant<'a>(worker: &'a str, grant: Option<&Path>) -> Result<(&'a st
 }
 
 async fn door_command(command: DoorCommand) -> Result<()> {
-    let (worker, home, reach, grant, listen, allow_origin, timeout) = match command {
+    let (worker, home, reach, grant, listen, allow_origin, timeout, public_url) = match command {
+        DoorCommand::Pair { label, home } => {
+            println!("{}", plink::oauth::pair(&home.dir, &label)?);
+            return Ok(());
+        }
+        DoorCommand::Unpair { label, home } => {
+            let gone = plink::oauth::unpair(&home.dir, &label)?;
+            anyhow::ensure!(gone > 0, "nothing is paired as {label}");
+            return Ok(());
+        }
+        DoorCommand::Paired { home } => {
+            for label in plink::oauth::paired(&home.dir)? {
+                println!("{label}");
+            }
+            return Ok(());
+        }
         DoorCommand::Key(DoorKeyCommand::New { label, home }) => {
             println!("{}", door::new_key(&home.dir, &label)?);
             return Ok(());
@@ -683,7 +723,17 @@ async fn door_command(command: DoorCommand) -> Result<()> {
             listen,
             allow_origin,
             timeout,
-        } => (worker, home, reach, grant, listen, allow_origin, timeout),
+            public_url,
+        } => (
+            worker,
+            home,
+            reach,
+            grant,
+            listen,
+            allow_origin,
+            timeout,
+            public_url,
+        ),
     };
     let max_result = reach.max_result();
     let reach = reach.reach();
@@ -710,6 +760,7 @@ async fn door_command(command: DoorCommand) -> Result<()> {
         origins: allow_origin,
         timeout: Duration::from_secs(timeout),
         max_result,
+        public_url,
     };
     let (bound, serve) = Door::open(config, dial)?.bind(listen).await?;
     println!(
