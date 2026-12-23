@@ -48,6 +48,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::audit::Audit;
 use crate::connect::present;
 use crate::lines::{MAX_REQUEST, read_line, write_line};
+use crate::oauth::{self, OAuth};
 use crate::strict;
 
 /// The one path the door answers on.
@@ -81,9 +82,14 @@ pub struct Config {
     pub timeout: Duration,
     /// Longest answer taken from the worker.
     pub max_result: usize,
+    /// Where the outside world reaches the door, such as
+    /// `https://door.example.com`. With it the door also lets an
+    /// assistant in by OAuth; without, by bearer key only.
+    pub public_url: Option<String>,
 }
 
 pub struct Door {
+    oauth: Option<OAuth>,
     config: Config,
     dial: Dial,
     asked: Audit,
@@ -484,7 +490,12 @@ fn check_headers(headers: &HeaderMap, msg: &Map<String, Value>) -> Result<(), St
 impl Door {
     pub fn open(config: Config, dial: Dial) -> Result<Arc<Self>> {
         fs::create_dir_all(&config.dir)?;
+        let oauth = match &config.public_url {
+            Some(url) => Some(OAuth::new(&config.dir, url, PATH)?),
+            None => None,
+        };
         Ok(Arc::new(Self {
+            oauth,
             asked: Audit::open(&config.dir.join("asked.jsonl"))?,
             config,
             dial,
@@ -496,16 +507,80 @@ impl Door {
     /// each time, so that removing one takes effect at once.
     fn who(&self, headers: &HeaderMap) -> Option<String> {
         let key = header_text(headers, "authorization")?.strip_prefix("Bearer ")?;
-        let digest = digest(key.trim());
+        let key = key.trim();
+        let digest = digest(key);
         let keys = read_keys(&self.config.dir).ok()?;
         // Every entry is compared, whichever matches.
-        keys.into_iter().fold(None, |found, (label, known)| {
+        let found = keys.into_iter().fold(None, |found, (label, known)| {
             if same(&known, &digest) {
                 Some(label)
             } else {
                 found
             }
-        })
+        });
+        found.or_else(|| self.oauth.as_ref()?.who(key))
+    }
+
+    /// The sign-in endpoints, when the door has them.
+    async fn sign_in(&self, oauth: &OAuth, request: Request<Incoming>) -> Reply {
+        let path = request.uri().path().to_owned();
+        // The page is the one thing here a browser is meant to post to,
+        // and only from itself. The metadata is for anyone to read.
+        let origin = header_text(request.headers(), "origin");
+        let allowed = match origin {
+            None => true,
+            Some(origin) if self.config.origins.iter().any(|o| o == origin) => true,
+            Some(origin) if path == "/authorize" => origin == oauth.origin(),
+            Some(_) => request.method() == Method::GET && path.starts_with("/.well-known/"),
+        };
+        if !allowed {
+            return reply(StatusCode::FORBIDDEN, None);
+        }
+        let method = request.method().as_str().to_owned();
+        let query = request.uri().query().map(str::to_owned);
+        let authorization = header_text(request.headers(), "authorization").map(str::to_owned);
+        let Ok(body) = Limited::new(request.into_body(), 64 * 1024).collect().await else {
+            return reply(StatusCode::PAYLOAD_TOO_LARGE, None);
+        };
+        let body = body.to_bytes();
+        let ask = oauth::Ask {
+            method: &method,
+            path: &path,
+            query: query.as_deref(),
+            authorization: authorization.as_deref(),
+            body: &body,
+        };
+        let Some(answer) = oauth.handle(&ask) else {
+            return reply(StatusCode::METHOD_NOT_ALLOWED, None);
+        };
+        let mut response = Response::new(Full::new(Bytes::from(answer.body)));
+        *response.status_mut() =
+            StatusCode::from_u16(answer.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let headers = response.headers_mut();
+        let fixed = [
+            (header::CONTENT_TYPE, answer.content_type),
+            (header::CACHE_CONTROL, "no-store"),
+            // The page is not to be drawn inside someone else's.
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+            ),
+        ];
+        for (name, value) in fixed {
+            headers.insert(name, HeaderValue::from_static(value));
+        }
+        let moving = [
+            (header::LOCATION, answer.location),
+            (header::WWW_AUTHENTICATE, answer.www_authenticate),
+        ];
+        for (name, value) in moving {
+            if let Some(value) = value.and_then(|v| HeaderValue::from_str(&v).ok()) {
+                headers.insert(name, value);
+            }
+        }
+        response
     }
 
     fn link(&self, label: &str) -> Link {
@@ -532,6 +607,13 @@ impl Door {
     }
 
     async fn handle(&self, request: Request<Incoming>) -> Reply {
+        let path = request.uri().path();
+        if let Some(oauth) = &self.oauth
+            && (path.starts_with("/.well-known/oauth-")
+                || matches!(path, "/register" | "/authorize" | "/token"))
+        {
+            return self.sign_in(oauth, request).await;
+        }
         if request.uri().path() != PATH {
             return reply(StatusCode::NOT_FOUND, None);
         }
@@ -550,7 +632,12 @@ impl Door {
         }
         let Some(who) = self.who(&headers) else {
             let mut response = reply(StatusCode::UNAUTHORIZED, None);
-            let bearer = HeaderValue::from_static("Bearer");
+            // With sign-in on, a client is told where to find it.
+            let bearer = self
+                .oauth
+                .as_ref()
+                .and_then(|o| HeaderValue::from_str(&o.challenge()).ok())
+                .unwrap_or(HeaderValue::from_static("Bearer"));
             response
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, bearer);

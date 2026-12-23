@@ -158,12 +158,49 @@ TLS-terminating reverse proxy in front of it, for example
 the assistant the address `https://door.example.com/mcp` and the bearer
 key. `plink door key remove muse` blocks that key from the next request.
 
+### An assistant that wants OAuth
+
+Some assistants will not take a pasted key and sign in with OAuth
+instead. Tell the door its public address and it serves that too:
+
+```sh
+./plink door run <ticket> --dir door --grant door.grant \
+    --public-url https://door.example.com
+```
+
+Give the assistant only the address `https://door.example.com/mcp`. It
+registers itself and sends your browser to the door's page. Then, on the
+machine the door runs on:
+
+```sh
+./plink door pair gemini --dir door        # prints a code: works once, for ten minutes
+```
+
+Type the code into the page. `plink door unpair gemini` shuts that
+assistant out from its next request; `plink door paired` lists who is in.
+
+There are no accounts: the pairing code is the whole of the owner's
+yes. Anyone can register a client and open the page, and without a code
+gets nothing. Check the address the page says it will send you back to
+before typing a code: it is the one thing on the page a stranger cannot
+choose freely and still receive your yes.
+
+What each assistant is documented to accept, read on 2026-12-23. None of
+it has been tried against the real service:
+
+| Assistant | Bearer key | OAuth | Other conditions |
+|---|---|---|---|
+| Claude (custom connector) | yes, as a request header | yes, with dynamic registration | |
+| Gemini app (custom app) | no | yes: dynamic registration, or a client ID and secret typed in | US, 18+, personal Google account |
+| Muse (custom connector) | yes | yes | created by asking Muse in chat; which registration it uses is not documented |
+
 Security differences from two agents that both run plink:
 
 - The assistant's operator and your proxy see everything sent and
   received.
 - The bearer key is a shared secret. Anyone who learns it can use the door
-  until you remove it.
+  until you remove it. An OAuth access token is the same kind of secret,
+  but lasts an hour and is renewed by a refresh token that works once.
 
 Keep the door's grant narrow.
 
@@ -199,13 +236,22 @@ Testing:
 - Untested: any NAT, a relay behind TLS, a second machine, a real model as
   a worker's brain, a stock MCP client on `plink connect`.
 - The door has not been used with a hosted assistant. It was driven by the
-  MCP Inspector command line (2.20.0) and by `curl`, over loopback, with
-  no proxy in front.
+  MCP Inspector command line (2.20.0) and by `curl`, and its OAuth by the
+  MCP TypeScript SDK's client (1.32.3), all over loopback with no proxy in
+  front.
 
 Door:
 
-- Bearer key only; no OAuth. Whether an assistant accepts a bearer key for
-  an MCP server depends on that assistant.
+- OAuth is the authorization code grant with PKCE, dynamic client
+  registration and refresh, for clients that run on a server. Not served:
+  Client ID Metadata Documents (which the MCP spec now prefers to dynamic
+  registration), a client ID and secret set up by hand, revocation and
+  introspection endpoints, clients that run in a browser page.
+- Authorization codes are held in memory: a sign-in under way when the
+  door restarts starts over. Tokens survive a restart.
+- A wrong pairing code is not counted or slowed. A code is 80 random
+  bits and lasts ten minutes.
+- Every key and every paired assistant acts under the door's one grant.
 - A request gets one JSON answer. Progress notices from a tool are
   dropped.
 - Wrong keys are not counted or rate-limited.

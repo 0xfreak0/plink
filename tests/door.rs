@@ -37,6 +37,7 @@ struct Options<'a> {
     brain: Option<String>,
     origins: &'a [&'a str],
     timeout: Duration,
+    public_url: Option<&'a str>,
 }
 
 impl Default for Options<'_> {
@@ -46,6 +47,7 @@ impl Default for Options<'_> {
             brain: None,
             origins: &[],
             timeout: Duration::from_secs(30),
+            public_url: None,
         }
     }
 }
@@ -118,6 +120,7 @@ impl World {
             origins: options.origins.iter().map(|o| o.to_string()).collect(),
             timeout: options.timeout,
             max_result: plink::lines::MAX_RESULT,
+            public_url: options.public_url.map(str::to_owned),
         };
         let (bound, serve) = Door::open(config, dial)
             .unwrap()
@@ -693,4 +696,538 @@ async fn an_answer_the_size_of_a_file_comes_back_over_http() {
         "{} bytes came back",
         back.len()
     );
+}
+
+// ---------------------------------------------------------------------
+// Signing in with OAuth
+
+const PUBLIC: &str = "https://door.test";
+const BACK: &str = "https://assistant.test/callback";
+
+/// A client as an assistant's cloud would run one, against a door that
+/// believes it is reached at `PUBLIC`.
+struct SignIn<'a> {
+    w: &'a World,
+    http: Client,
+    client_id: String,
+    secret: Option<String>,
+    verifier: String,
+}
+
+fn challenge(verifier: &str) -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier))
+}
+
+fn pairs(url: &str) -> std::collections::HashMap<String, String> {
+    let url = reqwest::Url::parse(url).unwrap();
+    url.query_pairs().into_owned().collect()
+}
+
+impl World {
+    async fn signing_in() -> Self {
+        World::new(Options {
+            public_url: Some(PUBLIC),
+            ..Options::default()
+        })
+        .await
+    }
+
+    /// The door's address for a path the metadata gave under `PUBLIC`.
+    fn at(&self, public: &str) -> String {
+        let path = public
+            .strip_prefix(PUBLIC)
+            .expect("an address of the door's");
+        format!("{}{path}", self.url.trim_end_matches(door::PATH))
+    }
+
+    async fn register(&self, meta: Value) -> Response {
+        let url = self.at(&format!("{PUBLIC}/register"));
+        self.http.post(url).json(&meta).send().await.unwrap()
+    }
+
+    fn pair(&self, label: &str) -> String {
+        plink::oauth::pair(&self.door_dir(), label).unwrap()
+    }
+}
+
+impl<'a> SignIn<'a> {
+    async fn new(w: &'a World, method: &str) -> SignIn<'a> {
+        let meta = json!({"client_name": "Test assistant", "redirect_uris": [BACK], "token_endpoint_auth_method": method});
+        let response = w.register(meta).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let made: Value = response.json_value().await;
+        SignIn {
+            w,
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+            client_id: made["client_id"].as_str().unwrap().to_owned(),
+            secret: made["client_secret"].as_str().map(str::to_owned),
+            verifier: "a-verifier-that-is-long-enough-to-be-one-0123456789".to_owned(),
+        }
+    }
+
+    fn authorize_url(&self, extra: &[(&str, &str)]) -> String {
+        let challenge = challenge(&self.verifier);
+        let mut query = vec![
+            ("response_type", "code"),
+            ("client_id", self.client_id.as_str()),
+            ("redirect_uri", BACK),
+            ("state", "xyz"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+        ];
+        for (name, value) in extra {
+            query.retain(|(n, _)| n != name);
+            if !value.is_empty() {
+                query.push((name, value));
+            }
+        }
+        let mut url = reqwest::Url::parse(&self.w.at(&format!("{PUBLIC}/authorize"))).unwrap();
+        url.query_pairs_mut().extend_pairs(query);
+        url.into()
+    }
+
+    /// Types `pairing` into the page; where the browser is sent, if anywhere.
+    async fn approve(&self, url: &str, pairing: &str) -> (StatusCode, Option<String>, String) {
+        let form = [("pairing", pairing), ("answer", "yes")];
+        let response = self.http.post(url).form(&form).send().await.unwrap();
+        let location = response
+            .headers()
+            .get("location")
+            .map(|l| l.to_str().unwrap().to_owned());
+        (response.status(), location, response.text().await.unwrap())
+    }
+
+    /// Signs in as `label`; the authorization code.
+    async fn code(&self, label: &str) -> String {
+        let (status, location, _) = self
+            .approve(&self.authorize_url(&[]), &self.w.pair(label))
+            .await;
+        assert_eq!(status, StatusCode::FOUND);
+        let back = pairs(&location.unwrap());
+        assert_eq!(back["state"], "xyz");
+        assert_eq!(
+            back["iss"], PUBLIC,
+            "RFC 9207: the client is told who answered"
+        );
+        back["code"].clone()
+    }
+
+    async fn token(&self, form: &[(&str, &str)]) -> (StatusCode, Value) {
+        let mut form = form.to_vec();
+        form.push(("client_id", &self.client_id));
+        if let Some(secret) = &self.secret {
+            form.push(("client_secret", secret));
+        }
+        let url = self.w.at(&format!("{PUBLIC}/token"));
+        let response = self.http.post(url).form(&form).send().await.unwrap();
+        (response.status(), response.json_value().await)
+    }
+
+    async fn exchange(&self, code: &str, verifier: &str) -> (StatusCode, Value) {
+        let form = [
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", BACK),
+            ("code_verifier", verifier),
+        ];
+        self.token(&form).await
+    }
+
+    async fn tokens(&self, label: &str) -> (String, String) {
+        let (status, body) = self.exchange(&self.code(label).await, &self.verifier).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["token_type"].as_str().unwrap().to_lowercase(),
+            "bearer"
+        );
+        (
+            body["access_token"].as_str().unwrap().to_owned(),
+            body["refresh_token"].as_str().unwrap().to_owned(),
+        )
+    }
+}
+
+async fn echo_as(w: &World, token: &str) -> StatusCode {
+    let call = request(
+        3,
+        "tools/call",
+        json!({"name": "echo", "arguments": {"text": "hi"}}),
+    );
+    w.post_as(token, &call, &[]).await.status()
+}
+
+#[tokio::test]
+async fn an_assistant_finds_its_way_from_a_refusal_to_a_token_and_in() {
+    let w = World::signing_in().await;
+
+    // Turned away, and told where to look.
+    let refused = w
+        .post_as("nothing", &request(1, "tools/list", json!({})), &[])
+        .await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    let told = refused.headers()["www-authenticate"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let resource_doc = format!("{PUBLIC}/.well-known/oauth-protected-resource");
+    assert!(
+        told.contains(&format!("resource_metadata=\"{resource_doc}\"")),
+        "{told}"
+    );
+
+    let resource: Value = w
+        .http
+        .get(w.at(&resource_doc))
+        .send()
+        .await
+        .unwrap()
+        .json_value()
+        .await;
+    assert_eq!(resource["resource"], format!("{PUBLIC}/mcp"));
+    assert_eq!(resource["authorization_servers"], json!([PUBLIC]));
+    let server_doc = w.at(&format!("{PUBLIC}/.well-known/oauth-authorization-server"));
+    let server: Value = w
+        .http
+        .get(server_doc)
+        .send()
+        .await
+        .unwrap()
+        .json_value()
+        .await;
+    assert_eq!(server["issuer"], PUBLIC);
+    assert_eq!(server["code_challenge_methods_supported"], json!(["S256"]));
+    for endpoint in [
+        "authorization_endpoint",
+        "token_endpoint",
+        "registration_endpoint",
+    ] {
+        assert!(server[endpoint].as_str().unwrap().starts_with(PUBLIC));
+    }
+
+    let s = SignIn::new(&w, "none").await;
+    assert!(s.secret.is_none());
+    let page = s
+        .http
+        .get(s.authorize_url(&[("resource", &format!("{PUBLIC}/mcp"))]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(page.headers()["x-frame-options"], "DENY");
+    let page = page.text().await.unwrap();
+    assert!(
+        page.contains("Test assistant") && page.contains("assistant.test"),
+        "{page}"
+    );
+
+    let (access, refresh) = s.tokens("gemini").await;
+    assert_eq!(echo_as(&w, &access).await, StatusCode::OK);
+    assert_eq!(w.record().last().unwrap()["decision"], "allowed");
+    let asked = fs::read_to_string(w.door_dir().join("asked.jsonl")).unwrap();
+    assert!(
+        asked.lines().last().unwrap().contains("\"key\":\"gemini\""),
+        "{asked}"
+    );
+    let stored = fs::read_to_string(w.door_dir().join("door-oauth.json")).unwrap();
+    assert!(
+        !stored.contains(&access) && !stored.contains(&refresh),
+        "only digests are kept"
+    );
+
+    // A refresh gives a new pair and spends the old one.
+    let (status, fresh) = s
+        .token(&[("grant_type", "refresh_token"), ("refresh_token", &refresh)])
+        .await;
+    assert_eq!(status, StatusCode::OK, "{fresh}");
+    let (access2, refresh2) = (
+        fresh["access_token"].as_str().unwrap(),
+        fresh["refresh_token"].as_str().unwrap(),
+    );
+    assert_eq!(echo_as(&w, access2).await, StatusCode::OK);
+    assert_eq!(echo_as(&w, &access).await, StatusCode::UNAUTHORIZED);
+    let (status, _) = s
+        .token(&[("grant_type", "refresh_token"), ("refresh_token", &refresh)])
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a refresh token works once"
+    );
+    assert_eq!(
+        echo_as(&w, refresh2).await,
+        StatusCode::UNAUTHORIZED,
+        "a refresh token is not a way in"
+    );
+
+    // Unpairing shuts it out at once, refresh and all.
+    assert_eq!(plink::oauth::unpair(&w.door_dir(), "gemini").unwrap(), 1);
+    assert_eq!(echo_as(&w, access2).await, StatusCode::UNAUTHORIZED);
+    let (status, _) = s
+        .token(&[("grant_type", "refresh_token"), ("refresh_token", refresh2)])
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // The bearer key is as it was.
+    assert_eq!(echo_as(&w, &w.key).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn without_a_pairing_code_the_page_gives_nothing() {
+    let w = World::signing_in().await;
+    let s = SignIn::new(&w, "none").await;
+    let url = s.authorize_url(&[]);
+    let real = w.pair("gemini");
+
+    for wrong in ["", "00000-00000-00000-00000", "' OR 1=1 --"] {
+        let (status, location, page) = s.approve(&url, wrong).await;
+        assert_eq!((status, location), (StatusCode::OK, None), "{wrong}");
+        assert!(page.contains("not one the door is waiting for"));
+    }
+    // Refusing sends the browser back with an error and no code.
+    let refuse = [("pairing", real.as_str()), ("answer", "no")];
+    let response = s.http.post(&url).form(&refuse).send().await.unwrap();
+    let back = pairs(response.headers()["location"].to_str().unwrap());
+    assert!(back.contains_key("error") && !back.contains_key("code"));
+
+    // The code works once: a second client that saw it typed gets nothing.
+    let (status, location, _) = s.approve(&url, &real).await;
+    assert!(status == StatusCode::FOUND && location.unwrap().contains("code="));
+    let (status, location, _) = s.approve(&url, &real).await;
+    assert_eq!((status, location), (StatusCode::OK, None));
+
+    // A page elsewhere cannot post the form for the owner.
+    let form = [("pairing", w.pair("gemini")), ("answer", "yes".to_owned())];
+    let foreign = s
+        .http
+        .post(&url)
+        .header("origin", "https://evil.test")
+        .form(&form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+    let own = s
+        .http
+        .post(&url)
+        .header("origin", PUBLIC)
+        .form(&form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(own.status(), StatusCode::FOUND);
+}
+
+#[tokio::test]
+async fn a_sign_in_cannot_be_bent_towards_someone_else() {
+    let w = World::signing_in().await;
+    let s = SignIn::new(&w, "none").await;
+
+    // An address the client never registered: no redirect at all, or the
+    // door would be a way to bounce a browser anywhere.
+    for extra in [
+        [("redirect_uri", "https://evil.test/callback")],
+        [("redirect_uri", "https://assistant.test/callback/../other")],
+        [("client_id", "plinkc_nobody")],
+    ] {
+        let (status, location, _) = s.approve(&s.authorize_url(&extra), &w.pair("gemini")).await;
+        assert_eq!(
+            (status, location),
+            (StatusCode::BAD_REQUEST, None),
+            "{extra:?}"
+        );
+    }
+    // A token for some other server.
+    let (status, location, _) = s
+        .approve(
+            &s.authorize_url(&[("resource", "https://other.test/mcp")]),
+            &w.pair("gemini"),
+        )
+        .await;
+    assert_eq!((status, location), (StatusCode::BAD_REQUEST, None));
+    // No PKCE, or the kind that proves nothing: no code comes back.
+    for extra in [
+        [("code_challenge", "")],
+        [("code_challenge_method", "plain")],
+    ] {
+        let (_, location, _) = s.approve(&s.authorize_url(&extra), &w.pair("gemini")).await;
+        assert!(
+            location.is_none_or(|l| !pairs(&l).contains_key("code")),
+            "{extra:?}"
+        );
+    }
+
+    // Registration: only TLS or this machine, and a name is only text.
+    for bad in [
+        "http://evil.test/cb",
+        "javascript:alert(1)",
+        "https://ok.test/cb#x",
+    ] {
+        let response = w.register(json!({"redirect_uris": [bad]})).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+    assert_eq!(
+        w.register(json!({"redirect_uris": []})).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let named = json!({"client_name": "<script>alert(1)</script>", "redirect_uris": [BACK], "token_endpoint_auth_method": "none"});
+    let id = w.register(named).await.json_value().await["client_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let page = s
+        .http
+        .get(s.authorize_url(&[("client_id", &id)]))
+        .send()
+        .await
+        .unwrap();
+    let csp = page.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let page = page.text().await.unwrap();
+    assert!(
+        !page.contains("<script>")
+            && page.contains("&lt;script&gt;")
+            && csp.contains("default-src 'none'")
+    );
+}
+
+#[tokio::test]
+async fn a_code_is_no_use_to_anyone_but_the_client_that_asked() {
+    let w = World::signing_in().await;
+    let s = SignIn::new(&w, "none").await;
+
+    // Stolen on its way back through the browser, without the verifier.
+    let code = s.code("gemini").await;
+    let (status, body) = s
+        .exchange(
+            &code,
+            "some-other-verifier-of-a-plausible-length-0123456789",
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.get("access_token").is_none());
+
+    // Taken to the token endpoint by another registered client.
+    let code = s.code("gemini").await;
+    let mut thief = SignIn::new(&w, "none").await;
+    thief.verifier = s.verifier.clone();
+    let (status, body) = thief.exchange(&code, &s.verifier).await;
+    assert!(
+        status != StatusCode::OK && body.get("access_token").is_none(),
+        "{body}"
+    );
+
+    // Used twice.
+    let code = s.code("gemini").await;
+    assert_eq!(s.exchange(&code, &s.verifier).await.0, StatusCode::OK);
+    assert_eq!(
+        s.exchange(&code, &s.verifier).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Asked for some other server at the token endpoint.
+    let code = s.code("gemini").await;
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("redirect_uri", BACK),
+        ("code_verifier", s.verifier.as_str()),
+        ("resource", "https://other.test/mcp"),
+    ];
+    let (status, body) = s.token(&form).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_target"))
+    );
+
+    // A token made up, or from a door that is not this one.
+    for made_up in [
+        "plinkat_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "",
+        "Bearer",
+    ] {
+        assert_eq!(echo_as(&w, made_up).await, StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[tokio::test]
+async fn a_client_with_a_secret_must_show_it() {
+    let w = World::signing_in().await;
+    let mut s = SignIn::new(&w, "client_secret_post").await;
+    let real = s.secret.clone().expect("it asked for a secret");
+    let stored = fs::read_to_string(w.door_dir().join("door-oauth.json")).unwrap();
+    assert!(!stored.contains(&real), "kept as a digest");
+
+    let code = s.code("claude").await;
+    s.secret = Some("plinkcs_wrong".to_owned());
+    assert_ne!(s.exchange(&code, &s.verifier).await.0, StatusCode::OK);
+    let code = s.code("claude").await;
+    s.secret = None;
+    assert_ne!(
+        s.exchange(&code, &s.verifier).await.0,
+        StatusCode::OK,
+        "nor with none at all"
+    );
+
+    s.secret = Some(real);
+    let (access, refresh) = s.tokens("claude").await;
+    assert_eq!(echo_as(&w, &access).await, StatusCode::OK);
+    // The secret is asked for again at a refresh.
+    let (status, _) = s
+        .token(&[("grant_type", "refresh_token"), ("refresh_token", &refresh)])
+        .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn strangers_registering_cannot_push_out_a_client_that_is_paired() {
+    let w = World::signing_in().await;
+    let s = SignIn::new(&w, "none").await;
+    let (access, refresh) = s.tokens("gemini").await;
+    for i in 0..80 {
+        let meta = json!({"client_name": format!("flood {i}"), "redirect_uris": [BACK]});
+        assert_eq!(w.register(meta).await.status(), StatusCode::CREATED);
+    }
+    let stored: Value =
+        serde_json::from_slice(&fs::read(w.door_dir().join("door-oauth.json")).unwrap()).unwrap();
+    assert_eq!(
+        stored["clients"].as_object().unwrap().len(),
+        64,
+        "what strangers can fill is bounded"
+    );
+    assert_eq!(echo_as(&w, &access).await, StatusCode::OK);
+    let (status, _) = s
+        .token(&[("grant_type", "refresh_token"), ("refresh_token", &refresh)])
+        .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_door_without_a_public_address_has_no_sign_in() {
+    let w = World::new(Options::default()).await;
+    let base = w.url.trim_end_matches(door::PATH).to_owned();
+    for path in [
+        "/.well-known/oauth-authorization-server",
+        "/authorize",
+        "/register",
+        "/token",
+    ] {
+        let status = w
+            .http
+            .get(format!("{base}{path}"))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+    let refused = w
+        .post_as("nothing", &request(1, "tools/list", json!({})), &[])
+        .await;
+    assert_eq!(refused.headers()["www-authenticate"], "Bearer");
 }

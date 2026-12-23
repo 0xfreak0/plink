@@ -12,6 +12,7 @@ pub mod letter;
 pub mod lines;
 pub mod mailbox;
 pub mod net;
+pub mod oauth;
 pub mod post;
 pub mod server;
 pub mod strict;
