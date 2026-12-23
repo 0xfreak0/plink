@@ -5,6 +5,7 @@
 //! default nothing is published and no relay is used: the worker's address
 //! travels in its ticket.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
@@ -19,12 +20,17 @@ use biscuit_auth::PrivateKey;
 use biscuit_auth::builder::Algorithm;
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
+use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use iroh_tickets::endpoint::EndpointTicket;
+use n0_future::StreamExt;
 use rustls::crypto::CryptoProvider;
 
 use crate::gate::Gate;
 
 pub const ALPN: &[u8] = b"plink/mcp/1";
+/// The mDNS service plink workers announce themselves under on a local
+/// network, when asked to.
+const LAN_SERVICE: &str = "plink";
 
 /// How an endpoint may be reached, and through whom.
 #[derive(Clone, Debug, Default)]
@@ -38,6 +44,9 @@ pub struct Reach {
     pub n0: bool,
     /// The address to bind, in place of every interface.
     pub bind: Option<SocketAddr>,
+    /// Use mDNS on the local network: a worker announces its key and
+    /// addresses to everyone there, and a caller can dial a key it knows.
+    pub lan: bool,
 }
 
 /// This agent's key, made on first use and kept in `dir/key`.
@@ -101,7 +110,54 @@ pub async fn endpoint(key: SecretKey, reach: &Reach, accept: bool) -> Result<End
             .bind_addr(addr)
             .map_err(|e| anyhow!("{addr}: {e}"))?;
     }
-    builder.bind().await.map_err(|e| anyhow!("binding: {e}"))
+    let endpoint = builder.bind().await.map_err(|e| anyhow!("binding: {e}"))?;
+    if reach.lan {
+        // Only a worker announces itself; a caller just looks.
+        endpoint
+            .address_lookup()
+            .map_err(|e| anyhow!("{e}"))?
+            .add(lan(endpoint.id(), accept)?);
+    }
+    Ok(endpoint)
+}
+
+fn lan(id: EndpointId, advertise: bool) -> Result<MdnsAddressLookup> {
+    MdnsAddressLookup::builder()
+        .service_name(LAN_SERVICE)
+        .advertise(advertise)
+        .build(id)
+        .map_err(|e| anyhow!("mDNS: {e}"))
+}
+
+/// Listens on the local network for `wait` and returns the plink workers
+/// that announced themselves. Being found is not being trusted: this says
+/// who is there, and a grant from someone you trust says what to do with it.
+pub async fn nearby(wait: Duration) -> Result<Vec<EndpointAddr>> {
+    let endpoint = endpoint(SecretKey::generate(), &Reach::default(), false).await?;
+    let mdns = lan(endpoint.id(), false)?;
+    endpoint
+        .address_lookup()
+        .map_err(|e| anyhow!("{e}"))?
+        .add(mdns.clone());
+    let mut events = mdns.subscribe().await;
+    let mut found = BTreeMap::new();
+    let listen = async {
+        while let Some(event) = events.next().await {
+            match event {
+                DiscoveryEvent::Discovered { endpoint_info, .. } => {
+                    let addr = endpoint_info.into_endpoint_addr();
+                    found.insert(addr.id, addr);
+                }
+                DiscoveryEvent::Expired { endpoint_id } => {
+                    found.remove(&endpoint_id);
+                }
+                _ => {}
+            }
+        }
+    };
+    let _ = tokio::time::timeout(wait, listen).await;
+    endpoint.close().await;
+    Ok(found.into_values().collect())
 }
 
 /// A ticket for dialling this endpoint: its key and where to find it now.

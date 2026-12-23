@@ -44,16 +44,27 @@ fn serve(dir: &Path, owner: &str, admit: &[&str]) -> Served {
     let files = dir.join("files");
     std::fs::create_dir_all(&files).unwrap();
     std::fs::write(files.join("notes.txt"), "field notes\n").unwrap();
+    let mut flags = Vec::new();
+    for admit in admit {
+        flags.extend(["--allow", admit]);
+    }
+    serve_with(
+        dir,
+        owner,
+        &flags,
+        &[PLINK, "toolbox", "--files", files.to_str().unwrap()],
+    )
+}
+
+/// Starts `plink serve` with `flags`, in front of `server`.
+fn serve_with(dir: &Path, owner: &str, flags: &[&str], server: &[&str]) -> Served {
     let mut command = Command::new(PLINK);
     command
         .args(["serve", "--bind", "127.0.0.1:0", "--trust", owner, "--dir"])
-        .arg(dir.join("state"));
-    for admit in admit {
-        command.args(["--allow", admit]);
-    }
-    command
-        .args(["--", PLINK, "toolbox", "--files"])
-        .arg(&files);
+        .arg(dir.join("state"))
+        .args(flags)
+        .arg("--")
+        .args(server);
     let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap())
@@ -282,4 +293,163 @@ async fn a_caller_without_the_post_quantum_exchange_cannot_connect() {
     };
     let hybrid = net::endpoint(hybrid_key, &reach, false).await.unwrap();
     assert!(hybrid.connect(addr, net::ALPN).await.is_ok());
+}
+
+#[test]
+fn a_task_left_at_a_mailbox_is_done_by_a_worker_that_looks_later() {
+    let s = setup();
+    let path = |name: &str| s.dir.path().join(name);
+    let text = |p: &Path| p.to_str().unwrap().to_owned();
+    let caller_dir = text(&path("caller"));
+
+    // A third party keeps the mailbox. Anyone may connect; its grants say
+    // who may use it.
+    let keeper = plink(&["grant", "keygen", "--out", &text(&path("keeper.key"))]);
+    let store = text(&path("store"));
+    let mailbox = serve_with(
+        &path("mailbox"),
+        &keeper,
+        &["--allow-any"],
+        &[PLINK, "mailbox", "--store", &store],
+    );
+    let mailbox_grant = |to: &str, name: &str| {
+        let file = path(name);
+        let grant = plink(&[
+            "grant",
+            "issue",
+            "--key",
+            &text(&path("keeper.key")),
+            "--to",
+            to,
+            "--worker",
+            &mailbox.id,
+            "--tool",
+            "publish",
+            "--tool",
+            "lookup",
+            "--tool",
+            "post",
+            "--tool",
+            "collect",
+            "--tool",
+            "discard",
+        ]);
+        std::fs::write(&file, grant).unwrap();
+        text(&file)
+    };
+    let post = |command: &[&str], rest: &[&str]| {
+        let grant = mailbox_grant(&s.caller, "caller-mailbox.grant");
+        let mut args = vec!["letter"];
+        args.extend_from_slice(command);
+        args.extend([
+            "--dir",
+            &caller_dir,
+            "--bind",
+            "127.0.0.1:0",
+            "--mailbox",
+            &mailbox.ticket,
+        ]);
+        args.extend(["--mailbox-grant", &grant]);
+        args.extend_from_slice(rest);
+        plink(&args)
+    };
+
+    // The worker is not running yet. Its key exists, so it can be granted
+    // the mailbox, and its card is not there, so nobody can write to it.
+    let worker_state = text(&path("worker/state"));
+    let worker_id = plink(&["id", "--dir", &worker_state]);
+    let worker_mailbox_grant = mailbox_grant(&worker_id, "worker-mailbox.grant");
+    post(&["publish"], &[]);
+
+    let worker = serve_with(
+        &path("worker"),
+        &s.owner,
+        &[
+            "--letters",
+            &mailbox.ticket,
+            "--letters-grant",
+            &worker_mailbox_grant,
+            "--letters-every",
+            "1",
+        ],
+        &[PLINK, "toolbox"],
+    );
+    assert_eq!(worker.id, worker_id);
+    let grant = s.grant(&s.caller, &worker.id, &["--tool", "echo", "--calls", "1"]);
+
+    // The caller never connects to the worker: no --allow names it.
+    let mut sent = None;
+    for _ in 0..30 {
+        let out = Command::new(PLINK)
+            .args([
+                "letter",
+                "task",
+                "--dir",
+                &caller_dir,
+                "--bind",
+                "127.0.0.1:0",
+            ])
+            .args([
+                "--mailbox",
+                &mailbox.ticket,
+                "--mailbox-grant",
+                &mailbox_grant(&s.caller, "caller-mailbox.grant"),
+            ])
+            .args([
+                "--to",
+                &worker.id,
+                "--grant",
+                grant.to_str().unwrap(),
+                "echo",
+                r#"{"text":"by letter"}"#,
+            ])
+            .output()
+            .unwrap();
+        if out.status.success() {
+            sent = Some(String::from_utf8(out.stdout).unwrap().trim().to_owned());
+            break;
+        }
+        // The worker has not left its card yet.
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let sent = sent.expect("the worker's card never appeared");
+
+    let mut answer = None;
+    for _ in 0..50 {
+        let collected = post(&["collect"], &[]);
+        if let Some(line) = collected.lines().next() {
+            answer = Some(serde_json::from_str::<Value>(line).unwrap());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let answer = answer.expect("no answer came by letter");
+    assert_eq!(answer["from"], worker.id.as_str());
+    assert_eq!(answer["body"]["re"], sent.as_str());
+    assert_eq!(answer["body"]["result"]["content"][0]["text"], "by letter");
+}
+
+#[test]
+fn an_invite_carries_the_ticket_and_the_grant() {
+    let s = setup();
+    let worker = serve(&s.dir.path().join("worker"), &s.owner, &[&s.caller]);
+    let grant = s.grant(&s.caller, &worker.id, &["--tool", "echo"]);
+    let invite = plink(&["invite", &worker.ticket, "--grant", grant.to_str().unwrap()]);
+
+    let out = Command::new(PLINK)
+        .args(["connect", &invite, "--bind", "127.0.0.1:0", "--dir"])
+        .arg(s.dir.path().join("caller"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            writeln!(
+                child.stdin.take().unwrap(),
+                "{}",
+                call(1, "echo", json!({"text": "invited"}))
+            )?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    assert_eq!(replies(&out)[0]["result"]["content"][0]["text"], "invited");
 }

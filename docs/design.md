@@ -119,10 +119,13 @@ Defaults, chosen for privacy over convenience:
   access setting of everyone, an allow-list, a deny-list, or an HTTP
   callback (`iroh-relay/src/main.rs` at v1.7.0, read). The plink relay
   admits the keys you list.
-- **Allow-list at the endpoint.** `EndpointHooks::after_handshake`
-  rejects any peer whose key is not listed, before a stream is opened.
-- **On a local network**, `iroh-mdns-address-lookup` finds the address
-  of a key you already trust. It never tells you whom to trust.
+- **Allow-list at the endpoint.** The worker closes a connection from
+  a key that is not listed as soon as the handshake has named it,
+  before any stream is read.
+- **On a local network**, with `--lan`, a worker announces its key and
+  addresses by mDNS (`iroh-mdns-address-lookup`), a caller can dial a
+  key it knows, and `plink nearby` lists who is announcing. That says
+  who is there. It never says whom to trust: a grant does.
 
 `--relay-only` removes the IP transports (`clear_ip_transports`) so the
 worker has no inbound port and its address is seen by its relay alone.
@@ -201,24 +204,32 @@ signature chain is checked once and the Datalog on every call.
 (Considered: presenting the grant once per connection. Refused because
 it adds a frame of our own before MCP starts.)
 
-A sketch of a grant, read against the Biscuit grammar but not yet run:
+A grant as built (`plink grant inspect` prints this):
 
 ```
-// signed by the owner; the worker trusts the owner's public key
-grant("7f3c");
-holder("ed25519/<A>");
-check if worker("ed25519/<B>");
-check if time($t), $t < 2026-12-23T19:00:00Z;
-right("calc");
+note {"plink":1,"holder":{"id":"<A>","key":"<A's Ed25519 key>"},"budgets":["1a80b4d3"]}
+right("echo");
 right("read_file");
-check if tool($t), $t != "read_file"
-      or tool("read_file"), arg("/path", $p), $p.starts_with("/srv/shared/");
-check if spent("7f3c", $n), $n < 20;
+check if listing(true) or tool($t), $t != "read_file"
+      or tool("read_file"), arg("/path", "notes.txt");
+check if spent("1a80b4d3", $n), $n < 5;
+check if time($t), $t < 2026-12-23T18:40:44Z;
+check if worker("<B>");
 ```
 
-For each call the gate supplies `time`, `worker`, `tool`, one `arg`
-fact per leaf of the arguments (by JSON Pointer), and `spent`, then
-allows the call if `right` names the tool and every check passes.
+The note is the block's context field, which its signature covers. It
+names the holder and the budgets the block checks, so the worker knows
+which counters to supply and to charge. A later block's note may name
+a new holder; it counts only if the block is a third-party block signed
+by the holder before it.
+
+For each call the gate supplies `time`, `worker`, `handoffs`, `tool`,
+`arg` and `arg_path` facts for each leaf of the arguments (by JSON
+Pointer), and `spent`, then allows the call if `right` names the tool
+and every check passes. A request that calls no tool (`tools/list`)
+gets `listing(true)` in place of `tool`, which is why a check on a
+tool begins with it. Rights are read from the first block only: a
+later block that states a right is ignored.
 
 Before fixing these fact names, read
 [Leastward's profile](https://github.com/Mcqscan/leastward/tree/main/spec):
@@ -255,14 +266,15 @@ narrowed grant with a budget of its own, so one task cannot spend
 everything; whether that is the default is to be decided with the
 first real run.
 
-A long task returns a handle through MCP's tasks extension
-(`io.modelcontextprotocol/tasks`: poll with `tasks/get`). A2A is the
-other standard for tasks; it can be added as a second payload on its
-own ALPN without touching the gate.
+Not built: a long task should return a handle through MCP's tasks
+extension (`io.modelcontextprotocol/tasks`: poll with `tasks/get`);
+today `task` is one call that answers when the model is done. A2A is
+the other standard for tasks; it can be added as a second payload on
+its own ALPN without touching the gate.
 
 The model is a program on the worker's machine. A grant does not keep
-it from the network or the disk; on Linux, Landlock does, as in
-QUOKKA's `brain.rs`. Not available on macOS.
+it from the network or the disk. On Linux, Landlock would, as in
+QUOKKA's `brain.rs`. Not built.
 
 ### 4.5 Record
 
@@ -271,15 +283,16 @@ replying, as QUOKKA does. It was the most useful thing in every QUOKKA
 test. Every entry carries the grant's block identifiers, so a line in
 the log can be tied to who authorised it.
 
-## 5. Later, each on a standard
+## 5. Beyond live calls, each on a standard
 
-Not in the first prototype. Each is a separate decision.
+Letters, tasks by letter and postage are built. The rest is not, and
+each is a separate decision.
 
 | Feature | Built on | Note |
 |---|---|---|
-| Letters for an agent that is away | HPKE (RFC 9180) with the X-Wing hybrid key encapsulation, in the `hpke` crate 0.15 | A mailbox is an ordinary plink worker offering `post` and `collect` tools under a grant; it stores ciphertext. X-Wing is still an IETF draft. Letters are the case a recorded copy threatens, so the hybrid matters here |
-| Tasks by letter | the above | A letter holds an MCP request and a grant |
-| Postage | a grant with a budget, issued by the mailbox's keeper | Anonymous postage would be Privacy Pass |
+| Letters for an agent that is away (built) | HPKE (RFC 9180) with the X-Wing hybrid key encapsulation, in the `hpke` crate 0.15 | A mailbox is an ordinary MCP server behind a plink gate; it holds ciphertext and learns who posted to whom. A letter is signed by its sender's identity key, names its recipient, and is sealed to a letter key the recipient signed. X-Wing is still an IETF draft. Letters are the case a recorded copy threatens, so the hybrid matters here. No forward secrecy |
+| Tasks by letter (built) | the above | A letter holds one tool call and a grant. The worker runs it through the gate as a call from the letter's signer, so the same limits and the same budget apply as on a live connection. A letter's ID is written down before its task runs: delivered twice, it is done once |
+| Postage (built, by composition) | a grant with a budget, issued by the mailbox's keeper | The mailbox's tools are granted like any others. Anonymous postage would be Anonymous Credit Tokens |
 | Group channels | MLS (RFC 9420) through OpenMLS, messages spread by iroh-gossip | The channel's owner orders membership changes, as SLIM's moderator does. Serverless ordering is research. QUOKKA had no groups; build this when something needs it |
 | Anonymous prepaid calls | Privacy Pass (RFC 9578) | The Rust crate is at 0.1. Worthless without hiding the network address too |
 | Hiding who talks to whom | Tor, through Arti | Large cost in speed. Not checked: the state of Arti's onion services |
@@ -428,23 +441,37 @@ server over a key-dialled connection, and nothing found binds the
 worker's own model to the caller's grant. That is the case for
 building, and it is a narrower case than the earlier note made.
 
-## 10. First prototype
+## 10. What is built
 
-One binary. Estimated 1,500 to 2,500 lines, most of it the gate and
-its tests.
+One binary, about 3,600 lines, and 1,700 of tests.
 
 1. `serve` and `connect` over iroh 1.7 with post-quantum required, no
-   n0 lookup, a relay given by address, an allow-list of keys.
+   n0 lookup unless asked for, a relay given by address, an allow-list
+   of keys, mDNS on a local network if asked for.
 2. MCP on one stream, both eras, wrapping a stdio MCP server.
 3. The gate: strict parsing, the method list, Biscuit checks on every
    `tools/call`, holder and hand-off chain, budget counter on disk,
-   revocation list.
+   revocation list, a record of every decision.
 4. `--brain` and the `task` tool, with the model's calls checked
    against the caller's grant.
-5. `grant issue | narrow | handoff | inspect | revoke`.
+5. `grant issue | narrow | handoff | inspect | revoke`, and invites.
+6. Letters: a mailbox server, sealed letters, and a worker that does
+   the tasks left for it, each once.
 
-Tests, ported from QUOKKA by scenario (each must fail without the
-check it tests):
+How far each has been run:
+
+- The gate, grants and letters: by automated tests, with the tools and
+  the mailbox as real processes.
+- iroh: by automated tests between processes on one machine, over
+  loopback, including the refusal of a caller without the hybrid key
+  exchange.
+- A relay: once, by hand, against a local `iroh-relay --dev`, which
+  speaks plain HTTP. A relay behind TLS has not been tried.
+- mDNS: once, by hand, on one machine.
+- Not at all: two machines, any NAT, n0's servers, a real model as
+  the worker's brain, a stock MCP client driving `plink connect`.
+
+Tests, by scenario:
 
 - a grant for one exact path reads that path and no other;
 - expired, self-issued, missing, wrong-worker, wrong-tool and
@@ -462,11 +489,12 @@ And from others' attack lists: a hand-off signed by a key that is not
 the current holder; a block that claims rights; duplicate keys; an
 argument smuggled one level down.
 
-Pinned versions: `iroh` 1.7.0 and `noq` 1.7 (Rust 1.91), `rmcp` 3.17.0,
-`biscuit-auth` 7.1.0. All MIT or Apache-2.0, compatible with this
-repository's MIT licence.
+Versions: `iroh` 1.7.0 and `noq` 1.7 (Rust 1.91), `biscuit-auth` 7.1.0,
+`hpke` 0.15. All MIT or Apache-2.0, compatible with this repository's
+MIT licence. The MCP SDK (`rmcp`) turned out not to be needed: the
+gate passes lines and reads only the fields it decides on.
 
-Then, before anything in section 5: QUOKKA's two real runs again, on
+Next, before anything else in section 5: QUOKKA's two real runs again, on
 plink. One home network; then three cloud machines with the same four
 combinations of address translation and the same task (a worker's
 model analysing files under `survey/`, the caller checking with
@@ -474,20 +502,31 @@ model analysing files under `survey/`, the caller checking with
 ready in 1.1 s direct, 4.8 s relayed. Then what QUOKKA has not tried:
 a home router that is not Linux's, and a carrier-grade NAT.
 
-## 11. To decide
+## 11. Decided for now, and open to change
 
-1. **How private.** This design defaults to your own relay and nothing
-   published. The cheaper start is n0's relays and DNS, which works
-   with no server and shows n0 who connects to whom. Tor is the third
-   option and changes the transport.
-2. **iroh 1.7 now or 2.0 later.** 2.0 changes identities and may not
-   interoperate with 1.x. Starting on 1.7 costs one migration of keys
-   and grants. Waiting costs an unknown number of weeks.
-3. **Whether to hide tools a grant does not cover** from `tools/list`.
-   It shows the model less to be tempted by; it makes the list differ
-   per caller.
-4. **The name of the `_meta` key** for the grant. MCP wants a prefix
-   the project controls.
+1. **How private.** Nothing is published and no relay is used unless a
+   flag says so. `--relay` is for a relay you run; `--n0` opts in to
+   n0's relays and DNS, which works with no server and shows n0 who
+   connects to whom. Tor would be a third option and a different
+   transport.
+2. **iroh 1.7, not waiting for 2.0.** 2.0 changes identities and may
+   not interoperate with 1.x. The cost will be one migration of keys
+   and grants; `Holder::of_endpoint` is the one place that assumes an
+   endpoint ID is an Ed25519 key.
+3. **Tools a grant does not cover are still listed** by `tools/list`.
+   Hiding them would show the model less to be tempted by, and make
+   the list differ per caller.
+4. **The `_meta` keys are `plink/grant` and `plink/peer`.** MCP asks for
+   a reverse-DNS prefix the project controls; there is no such domain
+   yet.
+
+Not decided, because it was not asked: **a hosted assistant as one
+side.** An assistant that runs in someone else's cloud cannot run
+`plink connect` or dial a key; it can only reach an MCP server at a
+public HTTPS address. Serving one would need a front door on a machine
+of yours that speaks MCP over HTTP to the assistant and plink to the
+worker, holding the assistant's key and grant for it. Nothing here
+does that.
 
 ## Sources
 

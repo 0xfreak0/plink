@@ -70,18 +70,59 @@ call the model makes through it is checked against the caller's grant and
 charged to the caller's budget. The worker's own powers do not come into
 it.
 
+### Work for an agent that is away
+
+A mailbox holds sealed letters. It is an MCP server like any other, so
+whoever keeps one puts it behind a gate and grants its tools:
+
+```sh
+KEEPER=$(./plink grant keygen --out keeper.key)
+./plink serve --dir mailbox --trust $KEEPER --allow-any \
+    -- ./plink mailbox --store letters
+./plink grant issue --key keeper.key --to <agent id> --worker <mailbox id> \
+    --tool publish --tool lookup --tool post --tool collect --tool discard \
+    > agent-mailbox.grant        # one for each agent; add --calls N as postage
+```
+
+A worker that looks in a mailbox does the tasks it finds there, each
+once, each under the grant the letter carries, and answers by letter:
+
+```sh
+./plink serve ... --letters <mailbox ticket> --letters-grant worker-mailbox.grant -- ...
+```
+
+A caller leaves a task and collects the answer later. The two never
+connect to each other:
+
+```sh
+M="--mailbox <mailbox ticket> --mailbox-grant caller-mailbox.grant --dir caller"
+./plink letter publish $M
+./plink letter task $M --to <worker id> --grant caller.grant echo '{"text":"hi"}'
+./plink letter collect $M
+```
+
+The mailbox learns who posted to whom, when and how much. It cannot read
+a letter (X-Wing: X25519 with ML-KEM-768) or pass off its own key as an
+agent's.
+
 ### Reaching a worker
 
 By default a worker publishes nothing and uses no relay: its ticket holds
 its key and its current addresses, and the two must be able to reach each
-other directly.
+other directly. `plink invite <ticket> --grant caller.grant` joins a
+ticket and a grant into one line that `plink connect` takes in place of
+both.
 
 | Flag | Effect |
 |---|---|
-| `--relay URL` | Use an `iroh-relay` you run. It sees which keys connect, never what they say |
+| `--relay URL` | Use an `iroh-relay` you run. It sees which keys connect, never what they say. With the same relay on both sides, a caller can dial a bare endpoint ID |
 | `--relay-only` | No socket anyone can dial; everything through the relay |
+| `--lan` | mDNS on the local network: a worker announces its key and addresses to everyone there, a caller can dial a bare endpoint ID, and `plink nearby` lists who is announcing |
 | `--n0` | n0's public relays and address lookup: dial by endpoint ID from anywhere, and n0 learns who dials whom |
 | `--bind ADDR` | One address in place of every interface |
+
+Finding a worker is not trusting it, and being found gives nothing away
+but a key and an address: every request still needs a grant.
 
 Every connection requires the hybrid post-quantum key exchange
 (X25519MLKEM768). One that cannot offer it is refused.
@@ -89,7 +130,17 @@ Every connection requires the hybrid post-quantum key exchange
 ## Not done, and known limits
 
 - **Run on one machine only.** The tests use real iroh connections over
-  loopback. No relay, no NAT and no second machine have been tried.
+  loopback. A relay was tried once by hand, a local one over plain HTTP;
+  mDNS once by hand. Not tried: any NAT, a relay behind TLS, n0's servers,
+  a second machine, a real model as a worker's brain, a stock MCP client
+  on `plink connect`.
+- **No way in for a hosted assistant.** Both sides run plink. An assistant
+  that lives in someone else's cloud and can only reach an HTTPS MCP
+  server cannot be either side.
+- A letter has no forward secrecy: whoever later takes an agent's letter
+  key opens every letter sealed to it. A worker's list of letters it has
+  done only grows. A task by letter is one tool call, and its answer must
+  fit in a letter (about 32 kB).
 - Identities and grant signatures are Ed25519: not post-quantum. See the
   design, section 8.
 - A worker's model is held to the caller's grant for tool calls. Nothing
@@ -110,4 +161,5 @@ cargo test
 ```
 
 `tests/gate.rs` plays the caller and the attacker against the gate.
-`tests/network.rs` runs two processes over iroh.
+`tests/letters.rs` does the same with a mailbox in between.
+`tests/network.rs` runs real processes over iroh on loopback.

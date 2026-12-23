@@ -10,14 +10,20 @@ use anyhow::{Context, Result, anyhow, bail};
 use biscuit_auth::builder::Algorithm;
 use biscuit_auth::{PrivateKey, PublicKey};
 use clap::{Args, Parser, Subcommand};
-use iroh::EndpointId;
+use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::{Endpoint, EndpointId, SecretKey};
+use iroh_tickets::endpoint::EndpointTicket;
 use plink::audit::Audit;
+use plink::client::Remote;
 use plink::gate::{Config, Gate};
 use plink::grant::{self, Holder, Terms};
+use plink::letter::Postbox;
+use plink::mailbox::Mailbox;
 use plink::net::{self, Allow, Reach};
+use plink::post::{self, Done};
 use plink::toolbox::Toolbox;
 use plink::{connect, ledger, server};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// MCP between agents, every call checked against a grant.
 #[derive(Parser)]
@@ -50,6 +56,82 @@ enum Command {
         #[arg(long)]
         files: Option<PathBuf>,
     },
+    /// An MCP server that holds sealed letters for agents that are away.
+    /// Put it behind `plink serve --allow-any`.
+    Mailbox {
+        /// Where the letters and cards are kept.
+        #[arg(long)]
+        store: PathBuf,
+    },
+    /// Send and collect sealed letters through a mailbox.
+    #[command(subcommand)]
+    Letter(LetterCommand),
+    /// Join a worker's ticket and a grant into one line to give a caller.
+    Invite {
+        ticket: String,
+        #[arg(long)]
+        grant: PathBuf,
+    },
+    /// List the plink workers announcing themselves on the local network.
+    /// Being found is not being trusted.
+    Nearby {
+        /// How long to listen.
+        #[arg(long, default_value_t = 3)]
+        seconds: u64,
+    },
+}
+
+#[derive(Args)]
+struct Post {
+    #[command(flatten)]
+    home: Home,
+    #[command(flatten)]
+    reach: ReachArgs,
+    /// The mailbox's ticket, or its endpoint ID when a relay or lookup can find it.
+    #[arg(long)]
+    mailbox: String,
+    /// The grant for the mailbox's own tools, as a file.
+    #[arg(long)]
+    mailbox_grant: PathBuf,
+}
+
+#[derive(Subcommand)]
+enum LetterCommand {
+    /// Leave your letter key at the mailbox, so that others can write to you.
+    Publish {
+        #[command(flatten)]
+        post: Post,
+    },
+    /// Send a worker a task to do when it next looks: one tool call, under
+    /// a grant you hold. Prints the letter's ID; the answer comes by letter.
+    Task {
+        #[command(flatten)]
+        post: Post,
+        /// The worker's endpoint ID.
+        #[arg(long)]
+        to: String,
+        /// The grant for the task, as a file.
+        #[arg(long)]
+        grant: PathBuf,
+        tool: String,
+        /// The tool's arguments, as JSON.
+        #[arg(default_value = "{}")]
+        arguments: String,
+    },
+    /// Send a letter of plain text.
+    Send {
+        #[command(flatten)]
+        post: Post,
+        #[arg(long)]
+        to: String,
+        text: String,
+    },
+    /// Collect your letters, one JSON object per line, and remove them
+    /// from the mailbox.
+    Collect {
+        #[command(flatten)]
+        post: Post,
+    },
 }
 
 #[derive(Args)]
@@ -73,6 +155,10 @@ struct ReachArgs {
     /// The address to bind, in place of every interface.
     #[arg(long)]
     bind: Option<SocketAddr>,
+    /// Use mDNS on the local network: a worker announces itself to
+    /// everyone there, and a caller can dial an endpoint ID it knows.
+    #[arg(long)]
+    lan: bool,
 }
 
 impl ReachArgs {
@@ -82,6 +168,7 @@ impl ReachArgs {
             relay_only: self.relay_only,
             n0: self.n0,
             bind: self.bind,
+            lan: self.lan,
         }
     }
 }
@@ -109,6 +196,16 @@ struct Serve {
     /// Seconds a delegated task may take.
     #[arg(long, default_value_t = 600)]
     brain_timeout: u64,
+    /// A mailbox to collect tasks from, by ticket or endpoint ID. Each task
+    /// letter is done once, under the grant it carries.
+    #[arg(long, requires = "letters_grant")]
+    letters: Option<String>,
+    /// The grant for the mailbox's own tools, as a file.
+    #[arg(long)]
+    letters_grant: Option<PathBuf>,
+    /// Seconds between looks at the mailbox.
+    #[arg(long, default_value_t = 30)]
+    letters_every: u64,
     /// The command that starts the MCP server to put behind the gate.
     #[arg(last = true, required = true)]
     server: Vec<String>,
@@ -116,15 +213,16 @@ struct Serve {
 
 #[derive(Args)]
 struct Connect {
-    /// The worker's ticket, or its endpoint ID when a relay or lookup can find it.
+    /// The worker's ticket, an invite, or its endpoint ID when a relay or
+    /// lookup can find it.
     worker: String,
     #[command(flatten)]
     home: Home,
     #[command(flatten)]
     reach: ReachArgs,
-    /// The grant to present, as a file.
+    /// The grant to present, as a file. Not needed with an invite.
     #[arg(long)]
-    grant: PathBuf,
+    grant: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -343,6 +441,19 @@ async fn serve(args: Serve) -> Result<()> {
             .collect::<Result<_>>()?,
         file: args.home.dir.join("allow"),
     };
+    let letters = match (&args.letters, &args.letters_grant) {
+        (Some(mailbox), Some(grant)) => Some(Letters {
+            mailbox: mailbox.clone(),
+            grant: read_grant(grant)?,
+            every: Duration::from_secs(args.letters_every),
+            postbox: Postbox::open(&args.home.dir, key.clone())?,
+            done: Done::open(&args.home.dir).or_else(|_| {
+                fs::create_dir_all(&args.home.dir)?;
+                Done::open(&args.home.dir)
+            })?,
+        }),
+        _ => None,
+    };
     let gate = Gate::open(Config {
         dir: args.home.dir,
         worker: key.public().to_string(),
@@ -359,6 +470,9 @@ async fn serve(args: Serve) -> Result<()> {
         "{}",
         serde_json::json!({"ready": true, "id": endpoint.id().to_string(), "ticket": ticket})
     );
+    if let Some(letters) = letters {
+        tokio::spawn(letters.run(endpoint.clone(), reach.clone(), gate.clone()));
+    }
     tokio::select! {
         () = net::serve(endpoint.clone(), gate, allow) => {}
         _ = tokio::signal::ctrl_c() => {}
@@ -367,13 +481,121 @@ async fn serve(args: Serve) -> Result<()> {
     Ok(())
 }
 
+/// A worker's errand to its mailbox.
+struct Letters {
+    mailbox: String,
+    grant: String,
+    every: Duration,
+    postbox: Postbox,
+    done: Done,
+}
+
+impl Letters {
+    /// Looks in the mailbox, does the tasks found there, and sleeps; for
+    /// as long as the worker runs. A round that fails is tried again.
+    async fn run(mut self, endpoint: Endpoint, reach: Reach, gate: std::sync::Arc<Gate>) {
+        let mut published = false;
+        loop {
+            let round = async {
+                let (conn, mut mailbox) =
+                    dial_mailbox(&endpoint, &self.mailbox, &reach, &self.grant).await?;
+                if !published {
+                    post::publish(&mut mailbox, &self.postbox).await?;
+                    published = true;
+                }
+                post::work(&mut mailbox, &self.postbox, &gate, &mut self.done).await?;
+                conn.close(0u32.into(), b"done");
+                anyhow::Ok(())
+            };
+            if let Err(e) = round.await {
+                eprintln!("plink: a look at the mailbox failed: {e:#}");
+            }
+            tokio::time::sleep(self.every).await;
+        }
+    }
+}
+
+type MailboxRemote = Remote<RecvStream, SendStream>;
+
+async fn dial_mailbox(
+    endpoint: &Endpoint,
+    mailbox: &str,
+    reach: &Reach,
+    grant: &str,
+) -> Result<(Connection, MailboxRemote)> {
+    let (conn, send, recv) = net::dial(endpoint, net::target(mailbox, reach)?).await?;
+    Ok((conn, Remote::new(recv, send, Some(grant.to_owned()))))
+}
+
+async fn letter_command(command: LetterCommand) -> Result<()> {
+    let post = match &command {
+        LetterCommand::Publish { post }
+        | LetterCommand::Task { post, .. }
+        | LetterCommand::Send { post, .. }
+        | LetterCommand::Collect { post } => post,
+    };
+    let reach = post.reach.reach();
+    let key: SecretKey = net::secret_key(&post.home.dir)?;
+    let postbox = Postbox::open(&post.home.dir, key.clone())?;
+    let endpoint = net::endpoint(key, &reach, false).await?;
+    let grant = read_grant(&post.mailbox_grant)?;
+    let (conn, mut mailbox) = dial_mailbox(&endpoint, &post.mailbox, &reach, &grant).await?;
+    let done = async {
+        match &command {
+            LetterCommand::Publish { .. } => post::publish(&mut mailbox, &postbox).await?,
+            LetterCommand::Task {
+                to,
+                grant,
+                tool,
+                arguments,
+                ..
+            } => {
+                let arguments: Value =
+                    serde_json::from_str(arguments).context("the arguments are not JSON")?;
+                let to = endpoint_id(to)?.to_string();
+                let body = post::task(tool, arguments, &read_grant(grant)?);
+                println!("{}", post::send(&mut mailbox, &postbox, &to, body).await?);
+            }
+            LetterCommand::Send { to, text, .. } => {
+                let to = endpoint_id(to)?.to_string();
+                let body = json!({"kind": "text", "text": text});
+                println!("{}", post::send(&mut mailbox, &postbox, &to, body).await?);
+            }
+            LetterCommand::Collect { .. } => loop {
+                let letters = post::collect(&mut mailbox, &postbox).await?;
+                if letters.is_empty() {
+                    break;
+                }
+                for letter in letters {
+                    println!("{}", serde_json::to_string(&letter)?);
+                }
+            },
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    conn.close(0u32.into(), b"done");
+    endpoint.close().await;
+    done
+}
+
+/// An invite is a ticket and a grant in one line: `plink:TICKET#GRANT`.
+fn split_invite(text: &str) -> Option<(&str, &str)> {
+    text.strip_prefix("plink:")?.split_once('#')
+}
+
 async fn connect_command(args: Connect) -> Result<()> {
     let reach = args.reach.reach();
-    let grant = read_grant(&args.grant)?;
+    let (worker, grant) = match (split_invite(&args.worker), &args.grant) {
+        (Some((ticket, grant)), None) => (ticket, grant.to_owned()),
+        (None, Some(grant)) => (args.worker.as_str(), read_grant(grant)?),
+        (Some(_), Some(_)) => bail!("an invite already holds its grant"),
+        (None, None) => bail!("give --grant, or an invite in place of the ticket"),
+    };
     let key = net::secret_key(&args.home.dir)?;
     let asked = Audit::open(&args.home.dir.join("asked.jsonl"))?;
     let endpoint = net::endpoint(key, &reach, false).await?;
-    let (conn, send, recv) = net::dial(&endpoint, net::target(&args.worker, &reach)?).await?;
+    let (conn, send, recv) = net::dial(&endpoint, net::target(worker, &reach)?).await?;
     let done = connect::proxy(
         tokio::io::stdin(),
         tokio::io::stdout(),
@@ -421,6 +643,27 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Connect(args) => connect_command(args).await?,
         Command::Grant(command) => grant_command(command)?,
         Command::Attach { socket } => attach(&socket).await?,
+        Command::Mailbox { store } => {
+            let tools = Mailbox::new(store)?;
+            server::serve(
+                "plink-mailbox",
+                tools,
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+            )
+            .await?;
+        }
+        Command::Letter(command) => letter_command(command).await?,
+        Command::Invite { ticket, grant } => {
+            EndpointTicket::from_str(&ticket).map_err(|e| anyhow!("not a ticket: {e}"))?;
+            println!("plink:{ticket}#{}", read_grant(&grant)?);
+        }
+        Command::Nearby { seconds } => {
+            for addr in net::nearby(Duration::from_secs(seconds)).await? {
+                let ticket = EndpointTicket::new(addr.clone()).to_string();
+                println!("{}", json!({"id": addr.id.to_string(), "ticket": ticket}));
+            }
+        }
         Command::Toolbox { files } => {
             let tools = Toolbox::new(files)?;
             server::serve(
