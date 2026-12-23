@@ -15,6 +15,7 @@ use iroh::{Endpoint, EndpointId, SecretKey};
 use iroh_tickets::endpoint::EndpointTicket;
 use plink::audit::Audit;
 use plink::client::Remote;
+use plink::door::{self, Dial, Door, Wire};
 use plink::gate::{Config, Gate};
 use plink::grant::{self, Holder, Terms};
 use plink::letter::Postbox;
@@ -66,6 +67,9 @@ enum Command {
     /// Send and collect sealed letters through a mailbox.
     #[command(subcommand)]
     Letter(LetterCommand),
+    /// A way in for a hosted assistant: MCP over HTTP in front, plink behind.
+    #[command(subcommand)]
+    Door(DoorCommand),
     /// Join a worker's ticket and a grant into one line to give a caller.
     Invite {
         ticket: String,
@@ -78,6 +82,59 @@ enum Command {
         /// How long to listen.
         #[arg(long, default_value_t = 3)]
         seconds: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum DoorCommand {
+    /// Serve MCP over plain HTTP on a local address, for a reverse proxy
+    /// that terminates TLS, and carry each request to one worker under
+    /// the door's own grant.
+    Run {
+        /// The worker's ticket, an invite, or its endpoint ID when a relay
+        /// or lookup can find it.
+        worker: String,
+        #[command(flatten)]
+        home: Home,
+        #[command(flatten)]
+        reach: ReachArgs,
+        /// The door's grant on the worker, as a file. Not needed with an invite.
+        #[arg(long)]
+        grant: Option<PathBuf>,
+        /// The local address to serve HTTP on.
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        listen: SocketAddr,
+        /// An `Origin` a browser may present. Without any, a request that
+        /// comes from a web page is refused.
+        #[arg(long)]
+        allow_origin: Vec<String>,
+        /// Seconds one request may take.
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+    },
+    /// Manage the bearer keys that let an assistant use the door.
+    #[command(subcommand)]
+    Key(DoorKeyCommand),
+}
+
+#[derive(Subcommand)]
+enum DoorKeyCommand {
+    /// Make a key and print it, once. Give it to the assistant.
+    New {
+        label: String,
+        #[command(flatten)]
+        home: Home,
+    },
+    /// List the labels of the keys on file.
+    List {
+        #[command(flatten)]
+        home: Home,
+    },
+    /// Remove a key. It is refused from the next request on.
+    Remove {
+        label: String,
+        #[command(flatten)]
+        home: Home,
     },
 }
 
@@ -584,14 +641,82 @@ fn split_invite(text: &str) -> Option<(&str, &str)> {
     text.strip_prefix("plink:")?.split_once('#')
 }
 
-async fn connect_command(args: Connect) -> Result<()> {
-    let reach = args.reach.reach();
-    let (worker, grant) = match (split_invite(&args.worker), &args.grant) {
-        (Some((ticket, grant)), None) => (ticket, grant.to_owned()),
-        (None, Some(grant)) => (args.worker.as_str(), read_grant(grant)?),
+/// The worker to dial and the grant to present, from a ticket and a grant
+/// file or from an invite that holds both.
+fn worker_and_grant<'a>(worker: &'a str, grant: Option<&Path>) -> Result<(&'a str, String)> {
+    match (split_invite(worker), grant) {
+        (Some((ticket, grant)), None) => Ok((ticket, grant.to_owned())),
+        (None, Some(grant)) => Ok((worker, read_grant(grant)?)),
         (Some(_), Some(_)) => bail!("an invite already holds its grant"),
         (None, None) => bail!("give --grant, or an invite in place of the ticket"),
+    }
+}
+
+async fn door_command(command: DoorCommand) -> Result<()> {
+    let (worker, home, reach, grant, listen, allow_origin, timeout) = match command {
+        DoorCommand::Key(DoorKeyCommand::New { label, home }) => {
+            println!("{}", door::new_key(&home.dir, &label)?);
+            return Ok(());
+        }
+        DoorCommand::Key(DoorKeyCommand::List { home }) => {
+            for label in door::key_labels(&home.dir)? {
+                println!("{label}");
+            }
+            return Ok(());
+        }
+        DoorCommand::Key(DoorKeyCommand::Remove { label, home }) => {
+            return door::remove_key(&home.dir, &label);
+        }
+        DoorCommand::Run {
+            worker,
+            home,
+            reach,
+            grant,
+            listen,
+            allow_origin,
+            timeout,
+        } => (worker, home, reach, grant, listen, allow_origin, timeout),
     };
+    let reach = reach.reach();
+    let (worker, grant) = worker_and_grant(&worker, grant.as_deref())?;
+    let addr = net::target(worker, &reach)?;
+    let endpoint = net::endpoint(net::secret_key(&home.dir)?, &reach, false).await?;
+    let dial: Dial = {
+        let endpoint = endpoint.clone();
+        std::sync::Arc::new(move || {
+            let (endpoint, addr) = (endpoint.clone(), addr.clone());
+            Box::pin(async move {
+                let (conn, send, recv) = net::dial(&endpoint, addr).await?;
+                Ok(Wire {
+                    read: Box::new(recv),
+                    write: Box::new(send),
+                    keep: Box::new(conn),
+                })
+            })
+        })
+    };
+    let config = door::Config {
+        dir: home.dir,
+        grant,
+        origins: allow_origin,
+        timeout: Duration::from_secs(timeout),
+    };
+    let (bound, serve) = Door::open(config, dial)?.bind(listen).await?;
+    println!(
+        "{}",
+        json!({"ready": true, "id": endpoint.id().to_string(), "listen": bound.to_string(), "path": door::PATH})
+    );
+    tokio::select! {
+        () = serve => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+    endpoint.close().await;
+    Ok(())
+}
+
+async fn connect_command(args: Connect) -> Result<()> {
+    let reach = args.reach.reach();
+    let (worker, grant) = worker_and_grant(&args.worker, args.grant.as_deref())?;
     let key = net::secret_key(&args.home.dir)?;
     let asked = Audit::open(&args.home.dir.join("asked.jsonl"))?;
     let endpoint = net::endpoint(key, &reach, false).await?;
@@ -654,6 +779,7 @@ async fn run(cli: Cli) -> Result<()> {
             .await?;
         }
         Command::Letter(command) => letter_command(command).await?,
+        Command::Door(command) => door_command(command).await?,
         Command::Invite { ticket, grant } => {
             EndpointTicket::from_str(&ticket).map_err(|e| anyhow!("not a ticket: {e}"))?;
             println!("plink:{ticket}#{}", read_grant(&grant)?);

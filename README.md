@@ -105,6 +105,34 @@ The mailbox learns who posted to whom, when and how much. It cannot read
 a letter (X-Wing: X25519 with ML-KEM-768) or pass off its own key as an
 agent's.
 
+### A hosted assistant
+
+An assistant that runs in someone else's cloud cannot run plink or dial a
+key. It can reach an MCP server at a public HTTPS address, so a door on
+an always-on machine of yours is that server: MCP over HTTP in front,
+plink behind. To the worker the door is a caller like any other, with a
+key and a grant of its own.
+
+```sh
+./plink id --dir door                      # the door's ID: have the worker --allow it,
+                                           # and issue a grant --to it, as for any caller
+./plink door key new muse --dir door       # prints a bearer key, once
+./plink door run <ticket> --dir door --grant door.grant
+# {"id":"<door id>","listen":"127.0.0.1:8787","path":"/mcp","ready":true}
+```
+
+The door speaks plain HTTP and binds to loopback only. Put a reverse
+proxy that terminates TLS in front of it, for instance
+`caddy reverse-proxy --from door.example.com --to 127.0.0.1:8787`, and
+give the assistant the address `https://door.example.com/mcp` and the key,
+to be sent as a bearer token. `plink door key remove muse` shuts it out
+from the next request.
+
+What this gives up next to two agents that both run plink: whoever runs
+the assistant sees everything it sends and receives, and so does your
+proxy; and a bearer key is a secret, not a key pair, so whoever learns
+it can use the door until you remove it. Keep the door's grant narrow.
+
 ### Reaching a worker
 
 By default a worker publishes nothing and uses no relay: its ticket holds
@@ -130,13 +158,16 @@ Every connection requires the hybrid post-quantum key exchange
 ## Not done, and known limits
 
 - **Run on one machine only.** The tests use real iroh connections over
-  loopback. A relay was tried once by hand, a local one over plain HTTP;
-  mDNS once by hand. Not tried: any NAT, a relay behind TLS, n0's servers,
-  a second machine, a real model as a worker's brain, a stock MCP client
-  on `plink connect`.
-- **No way in for a hosted assistant.** Both sides run plink. An assistant
-  that lives in someone else's cloud and can only reach an HTTPS MCP
-  server cannot be either side.
+  loopback. Tried once each by hand, with both ends on this machine: a
+  local relay over plain HTTP, mDNS, and `--n0`. Not tried: any NAT, a
+  relay behind TLS, a second machine, a real model as a worker's brain, a
+  stock MCP client on `plink connect`.
+- **The door has met no hosted assistant.** It was driven by the MCP
+  Inspector's command line (2.20.0) and by `curl`, over loopback, with no
+  proxy in front. Whether a given assistant accepts a bearer key for an
+  MCP server is for that assistant to say; there is no OAuth here. A
+  request gets one JSON answer: progress notices from a tool are dropped.
+  Wrong keys are not counted or slowed. One door leads to one worker.
 - A letter has no forward secrecy: whoever later takes an agent's letter
   key opens every letter sealed to it. A worker's list of letters it has
   done only grows. A task by letter is one tool call, and its answer must
@@ -162,4 +193,5 @@ cargo test
 
 `tests/gate.rs` plays the caller and the attacker against the gate.
 `tests/letters.rs` does the same with a mailbox in between.
+`tests/door.rs` plays a hosted assistant against the door over HTTP.
 `tests/network.rs` runs real processes over iroh on loopback.

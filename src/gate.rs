@@ -256,8 +256,10 @@ impl Gate {
         let stdout = child.stdout.take().context("the server has no stdout")?;
 
         let (events, mut inbox) = mpsc::channel(256);
-        pump(reader, events.clone(), Event::Caller);
-        pump(stdout, events.clone(), Event::Server);
+        // Stopped when the session ends, so that the caller's stream is
+        // let go of then and not at the next line it sends.
+        let _caller = StopOnDrop(pump(reader, events.clone(), Event::Caller));
+        let _server = StopOnDrop(pump(stdout, events.clone(), Event::Server));
         let mut session = Session {
             gate: self,
             peer,
@@ -298,12 +300,21 @@ impl Gate {
     }
 }
 
+struct StopOnDrop(JoinHandle<()>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Reads lines from `reader` into the session's inbox until it ends.
 fn pump<R>(
     reader: R,
     events: mpsc::Sender<Event>,
     wrap: impl Fn(Option<String>) -> Event + Send + 'static,
-) where
+) -> JoinHandle<()>
+where
     R: AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
@@ -317,7 +328,7 @@ fn pump<R>(
                 break;
             }
         }
-    });
+    })
 }
 
 fn task_tool() -> Value {

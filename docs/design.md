@@ -443,7 +443,7 @@ building, and it is a narrower case than the earlier note made.
 
 ## 10. What is built
 
-One binary, about 3,600 lines, and 1,700 of tests.
+One binary, about 4,500 lines, and 2,300 of tests.
 
 1. `serve` and `connect` over iroh 1.7 with post-quantum required, no
    n0 lookup unless asked for, a relay given by address, an allow-list
@@ -457,6 +457,10 @@ One binary, about 3,600 lines, and 1,700 of tests.
 5. `grant issue | narrow | handoff | inspect | revoke`, and invites.
 6. Letters: a mailbox server, sealed letters, and a worker that does
    the tasks left for it, each once.
+7. The door: MCP's Streamable HTTP binding in front, plink behind, for
+   an assistant that can only reach an HTTPS address. Bearer keys kept
+   as digests; one conversation with the worker per key; a request is
+   answered with one JSON object; closing the connection cancels it.
 
 How far each has been run:
 
@@ -468,8 +472,15 @@ How far each has been run:
 - A relay: once, by hand, against a local `iroh-relay --dev`, which
   speaks plain HTTP. A relay behind TLS has not been tried.
 - mDNS: once, by hand, on one machine.
-- Not at all: two machines, any NAT, n0's servers, a real model as
-  the worker's brain, a stock MCP client driving `plink connect`.
+- n0's relays and address lookup: once, by hand, with both ends on one
+  machine.
+- The door: by automated tests over HTTP on loopback, and once by hand
+  with the MCP Inspector's command line (2.20.0), which opened with the
+  older `initialize` handshake, listed tools, called one and was
+  refused another.
+- Not at all: two machines, any NAT, a real model as the worker's
+  brain, a stock MCP client driving `plink connect`, a hosted assistant
+  at the door, a TLS proxy in front of it.
 
 Tests, by scenario:
 
@@ -519,14 +530,17 @@ a home router that is not Linux's, and a carrier-grade NAT.
 4. **The `_meta` keys are `plink/grant` and `plink/peer`.** MCP asks for
    a reverse-DNS prefix the project controls; there is no such domain
    yet.
-
-Not decided, because it was not asked: **a hosted assistant as one
-side.** An assistant that runs in someone else's cloud cannot run
-`plink connect` or dial a key; it can only reach an MCP server at a
-public HTTPS address. Serving one would need a front door on a machine
-of yours that speaks MCP over HTTP to the assistant and plink to the
-worker, holding the assistant's key and grant for it. Nothing here
-does that.
+5. **A hosted assistant comes in by a door, with a bearer key.** An
+   assistant that runs in someone else's cloud cannot run `plink
+   connect` or dial a key; it can only reach an MCP server at a public
+   HTTPS address. `plink door run` is that server, on a machine of
+   yours, holding a key and a grant of its own on the worker. This is
+   the one place the design steps down from what the rest holds to:
+   encryption ends at the door, the assistant's operator reads
+   everything, and the assistant proves itself with a secret that can
+   be copied. OAuth, which lets the assistant's owner sign in instead
+   of pasting a key, is not built. The door does not terminate TLS; a
+   reverse proxy does.
 
 ## Sources
 
