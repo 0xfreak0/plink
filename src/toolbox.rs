@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::server::Tools;
 
 /// Largest file `read_file` returns.
-const MAX_FILE: u64 = 512 * 1024;
+const MAX_FILE: u64 = 8 << 20;
 
 pub struct Toolbox {
     /// The directory `read_file` serves, already resolved.

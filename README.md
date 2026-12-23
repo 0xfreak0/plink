@@ -179,6 +179,10 @@ Every connection requires the hybrid post-quantum key exchange
 - A prefix limit compares text. The tool behind the gate must still
   resolve the path it opens; the sample toolbox does.
 - Expiry reads the worker's clock.
+- A request may be up to 1 MB and an answer up to 32 MB (`--max-result-mb`),
+  so a tool can return a file such as an image as text. Each is held in
+  memory whole; nothing streams. A task handed to a worker's model
+  answers in text, up to 1 MB.
 - The server behind the gate is started once per conversation.
 - Resources, prompts and subscriptions are refused, not granted.
 - A grant bounds what an agent may ask. It does not make what comes back

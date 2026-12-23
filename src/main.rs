@@ -216,9 +216,16 @@ struct ReachArgs {
     /// everyone there, and a caller can dial an endpoint ID it knows.
     #[arg(long)]
     lan: bool,
+    /// The largest answer to take, in megabytes. An answer may carry a
+    /// file, such as an image; one over the limit ends the conversation.
+    #[arg(long, default_value_t = 32)]
+    max_result_mb: usize,
 }
 
 impl ReachArgs {
+    fn max_result(&self) -> usize {
+        self.max_result_mb << 20
+    }
     fn reach(&self) -> Reach {
         Reach {
             relay: self.relay.clone(),
@@ -520,6 +527,7 @@ async fn serve(args: Serve) -> Result<()> {
             .brain
             .map(|line| vec!["sh".to_owned(), "-c".to_owned(), line]),
         brain_timeout: Duration::from_secs(args.brain_timeout),
+        max_result: args.reach.max_result(),
     })?;
     let endpoint = net::endpoint(key, &reach, true).await?;
     let ticket = net::ticket(&endpoint, &reach).await?;
@@ -677,6 +685,7 @@ async fn door_command(command: DoorCommand) -> Result<()> {
             timeout,
         } => (worker, home, reach, grant, listen, allow_origin, timeout),
     };
+    let max_result = reach.max_result();
     let reach = reach.reach();
     let (worker, grant) = worker_and_grant(&worker, grant.as_deref())?;
     let addr = net::target(worker, &reach)?;
@@ -700,6 +709,7 @@ async fn door_command(command: DoorCommand) -> Result<()> {
         grant,
         origins: allow_origin,
         timeout: Duration::from_secs(timeout),
+        max_result,
     };
     let (bound, serve) = Door::open(config, dial)?.bind(listen).await?;
     println!(
@@ -728,6 +738,7 @@ async fn connect_command(args: Connect) -> Result<()> {
         recv,
         &grant,
         Some(&asked),
+        args.reach.max_result(),
     )
     .await;
     // Why the worker closed, when it said: for one, "not on the allow-list".

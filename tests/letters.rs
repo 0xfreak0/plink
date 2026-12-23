@@ -32,6 +32,7 @@ fn gate(dir: &Path, owner: &PrivateKey, id: &str, server: &[&str]) -> Arc<Gate> 
         server: server.iter().map(|s| s.to_string()).collect(),
         brain: None,
         brain_timeout: Duration::from_secs(30),
+        max_result: plink::lines::MAX_RESULT,
     })
     .unwrap()
 }
@@ -340,10 +341,14 @@ async fn a_mailbox_gives_each_agent_only_its_own_letters() {
     plink::lines::write_line(&mut write, &claim.to_string())
         .await
         .unwrap();
-    let reply = plink::lines::read_line(&mut tokio::io::BufReader::new(read), &mut Vec::new())
-        .await
-        .unwrap()
-        .unwrap();
+    let reply = plink::lines::read_line(
+        &mut tokio::io::BufReader::new(read),
+        &mut Vec::new(),
+        1 << 20,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let reply: Value = serde_json::from_str(&reply).unwrap();
     assert_eq!(client::text(&reply["result"]).unwrap(), "[]");
 

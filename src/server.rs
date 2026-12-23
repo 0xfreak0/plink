@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 
 use crate::PEER_META;
-use crate::lines::{read_line, write_line};
+use crate::lines::{MAX_REQUEST, read_line, write_line};
 
 const VERSIONS: [&str; 2] = ["2026-07-28", "2025-11-25"];
 
@@ -42,7 +42,7 @@ where
     let info = json!({"name": name, "version": env!("CARGO_PKG_VERSION")});
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
-    while let Some(line) = read_line(&mut reader, &mut buf).await? {
+    while let Some(line) = read_line(&mut reader, &mut buf, MAX_REQUEST).await? {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
             continue;
         };

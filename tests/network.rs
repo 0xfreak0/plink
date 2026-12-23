@@ -453,3 +453,47 @@ fn an_invite_carries_the_ticket_and_the_grant() {
         .unwrap();
     assert_eq!(replies(&out)[0]["result"]["content"][0]["text"], "invited");
 }
+
+#[test]
+fn a_large_answer_crosses_iroh_and_a_caller_can_cap_what_it_takes() {
+    let s = setup();
+    let worker = serve(&s.dir.path().join("worker"), &s.owner, &[&s.caller]);
+    let big = "0123456789abcdef".repeat(3 * 65536);
+    std::fs::write(s.dir.path().join("worker/files/big.txt"), &big).unwrap();
+    let grant = s.grant(&s.caller, &worker.id, &["--tool", "read_file"]);
+    let read = [call(1, "read_file", json!({"path": "big.txt"}))];
+
+    let out = connect(&s.dir.path().join("caller"), &worker.ticket, &grant, &read);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(replies(&out)[0]["result"]["content"][0]["text"] == big.as_str());
+
+    // A caller that will take one megabyte gets none of a three-megabyte answer.
+    let out = Command::new(PLINK)
+        .args([
+            "connect",
+            &worker.ticket,
+            "--bind",
+            "127.0.0.1:0",
+            "--max-result-mb",
+            "1",
+            "--dir",
+        ])
+        .arg(s.dir.path().join("caller"))
+        .arg("--grant")
+        .arg(&grant)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            writeln!(child.stdin.take().unwrap(), "{}", read[0])?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("longer than the limit"));
+}
