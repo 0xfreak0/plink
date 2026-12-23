@@ -1,37 +1,64 @@
 # plink
 
-Two agents with different owners working together across machines, with
-no API key and no service in the middle. One asks, the other holds the
-tools, and a signed grant says exactly what the first may ask for.
+plink lets an agent on one machine call MCP tools held by an agent on
+another machine, under a signed grant that limits which tools, which
+arguments, how many calls and for how long. It needs no API key and no
+hosted service.
 
-Every protocol underneath is somebody else's: [iroh](https://github.com/n0-computer/iroh)
-to reach a key through NAT, [MCP](https://modelcontextprotocol.io) for the
-calls, [Biscuit](https://www.biscuitsec.org) for the grants. plink is the
-gate between them. Design, prior art and what was given up:
-[`docs/design.md`](docs/design.md).
+It is built on three existing protocols:
 
-**A prototype that nobody outside has reviewed. Do not put it in front of
-anything you care about.**
+- [iroh](https://github.com/n0-computer/iroh): connections addressed by
+  public key, through NAT.
+- [MCP](https://modelcontextprotocol.io): the tool calls.
+- [Biscuit](https://www.biscuitsec.org): the grants.
 
-## What a grant does
+plink is the gate that checks each MCP call against a grant before it
+reaches the tools. Design and prior art: [`docs/design.md`](docs/design.md).
 
-- Names its holder. A copied grant is useless without the holder's key.
-- Lists tools, and limits their arguments: an exact value, a prefix, no
-  arguments but these.
-- Carries a budget of calls and an expiry, and can name one worker.
-- Can be narrowed by whoever holds it, offline, and never widened.
-- Can be handed to another agent, signed by its holder.
-- Can be revoked on the worker.
+**Status: prototype, with no external review. Do not use it to protect
+anything of value.**
 
-The worker checks it on every call. Anything refused never reaches the
-tools, and the caller's model is told why.
+## Features
 
-## Try it
+- **Grants.** A grant:
+  - names its holder, and is unusable without the holder's key;
+  - lists the allowed tools and limits their arguments (exact value,
+    prefix, or a fixed set of argument names);
+  - carries a call budget and an expiry, and can name one worker;
+  - can be narrowed offline by its holder, and cannot be widened;
+  - can be handed to another agent, signed by its holder;
+  - can be revoked on the worker.
+- **Per-call checking.** The worker checks the grant on every call. A
+  refused call does not reach the tools, and the caller receives the
+  reason.
+- **Any MCP server as a worker.** `plink serve` wraps a stdio MCP server.
+  `plink connect` is a stdio MCP server to the client.
+- **Task delegation.** A worker can run a model of its own on a caller's
+  task, with the model's tool calls held to the caller's grant.
+- **Mailbox.** Sealed letters let a caller leave a task for a worker that
+  is offline and collect the answer later.
+- **HTTP door.** An MCP-over-HTTP endpoint for hosted assistants that
+  cannot run plink.
+- **Transport options.** Direct, self-hosted relay, relay-only, mDNS on
+  the LAN, or n0's public relays.
+- **Post-quantum key exchange.** Every connection requires X25519MLKEM768.
+
+## Use cases
+
+- Two agents with different owners sharing a limited set of tools across
+  machines.
+- Giving another agent read access to one file or directory for a fixed
+  time and number of calls.
+- Handing a whole task to a remote agent that has its own model.
+- Queuing work for an agent that is not online.
+- Exposing a narrow set of tools to a cloud-hosted assistant.
+
+## Quick start
 
 ```sh
 cargo build --release && cd target/release
 
-OWNER=$(./plink grant keygen --out owner.key)   # whoever authorises callers
+OWNER=$(./plink grant keygen --out owner.key)   # the key that authorises callers
 CALLER=$(./plink id --dir caller)               # the calling agent's key
 
 # The worker: any MCP server behind the gate. Here, the built-in sample.
@@ -49,31 +76,35 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file"
     ./plink connect <ticket> --dir caller --grant caller.grant
 ```
 
-To an MCP client, `plink connect <ticket> --dir caller --grant caller.grant`
-is a stdio MCP server: put that command where a server command goes.
+To use it from an MCP client, configure
+`plink connect <ticket> --dir caller --grant caller.grant` as the server
+command.
 
-`plink grant inspect --grant caller.grant` shows a grant's rules and the
-identifier of each block; `plink grant revoke <identifier> --dir worker`
-refuses it from the next call. `narrow` and `handoff` take the same limits
-as `issue`.
+Grant commands:
 
-### A worker with a model of its own
+| Command | Effect |
+|---|---|
+| `plink grant inspect --grant caller.grant` | Shows the grant's rules and the identifier of each block |
+| `plink grant revoke <identifier> --dir worker` | The worker refuses the grant from the next call |
+| `plink grant narrow`, `plink grant handoff` | Take the same limits as `issue` |
+
+## A worker with its own model
 
 ```sh
 ./plink serve ... --brain 'my-agent --mcp "plink attach $PLINK_MCP_SOCKET"' -- ...
 ```
 
-adds a `task` tool. A caller whose grant covers it can hand over a whole
-task. The command gets the prompt on standard input and answers on
-standard output; `PLINK_MCP_SOCKET` names a socket that speaks MCP. Every
-call the model makes through it is checked against the caller's grant and
-charged to the caller's budget. The worker's own powers do not come into
-it.
+`--brain` adds a `task` tool. A caller whose grant covers `task` can send
+a prompt. The command receives the prompt on standard input and answers on
+standard output. `PLINK_MCP_SOCKET` names a socket that speaks MCP. Every
+call the model makes through that socket is checked against the caller's
+grant and charged to the caller's budget. The worker's own permissions are
+not used.
 
-### Work for an agent that is away
+## Mailbox: tasks for an offline agent
 
-A mailbox holds sealed letters. It is an MCP server like any other, so
-whoever keeps one puts it behind a gate and grants its tools:
+A mailbox stores sealed letters. It is an MCP server, so it runs behind a
+gate and its tools are granted like any others:
 
 ```sh
 KEEPER=$(./plink grant keygen --out keeper.key)
@@ -81,18 +112,18 @@ KEEPER=$(./plink grant keygen --out keeper.key)
     -- ./plink mailbox --store letters
 ./plink grant issue --key keeper.key --to <agent id> --worker <mailbox id> \
     --tool publish --tool lookup --tool post --tool collect --tool discard \
-    > agent-mailbox.grant        # one for each agent; add --calls N as postage
+    > agent-mailbox.grant        # one for each agent; add --calls N to cap usage
 ```
 
-A worker that looks in a mailbox does the tasks it finds there, each
-once, each under the grant the letter carries, and answers by letter:
+A worker given a mailbox runs each task it finds there once, under the
+grant the letter carries, and replies by letter:
 
 ```sh
 ./plink serve ... --letters <mailbox ticket> --letters-grant worker-mailbox.grant -- ...
 ```
 
-A caller leaves a task and collects the answer later. The two never
-connect to each other:
+A caller posts a task and collects the answer later. Caller and worker
+never connect to each other:
 
 ```sh
 M="--mailbox <mailbox ticket> --mailbox-grant caller-mailbox.grant --dir caller"
@@ -101,17 +132,17 @@ M="--mailbox <mailbox ticket> --mailbox-grant caller-mailbox.grant --dir caller"
 ./plink letter collect $M
 ```
 
-The mailbox learns who posted to whom, when and how much. It cannot read
-a letter (X-Wing: X25519 with ML-KEM-768) or pass off its own key as an
-agent's.
+The mailbox sees sender, recipient, time and size. It cannot read a letter
+(sealed with X-Wing: X25519 with ML-KEM-768) and cannot substitute its own
+key for an agent's.
 
-### A hosted assistant
+## Door: hosted assistants
 
-An assistant that runs in someone else's cloud cannot run plink or dial a
-key. It can reach an MCP server at a public HTTPS address, so a door on
-an always-on machine of yours is that server: MCP over HTTP in front,
-plink behind. To the worker the door is a caller like any other, with a
-key and a grant of its own.
+A hosted assistant cannot run plink or dial a key, but it can reach an MCP
+server at a public HTTPS address. `plink door` is that server: MCP over
+HTTP on one side, plink on the other. It runs on a machine you keep
+online. The worker treats the door as an ordinary caller with its own key
+and grant.
 
 ```sh
 ./plink id --dir door                      # the door's ID: have the worker --allow it,
@@ -121,72 +152,93 @@ key and a grant of its own.
 # {"id":"<door id>","listen":"127.0.0.1:8787","path":"/mcp","ready":true}
 ```
 
-The door speaks plain HTTP and binds to loopback only. Put a reverse
-proxy that terminates TLS in front of it, for instance
-`caddy reverse-proxy --from door.example.com --to 127.0.0.1:8787`, and
-give the assistant the address `https://door.example.com/mcp` and the key,
-to be sent as a bearer token. `plink door key remove muse` shuts it out
-from the next request.
+The door speaks plain HTTP and binds to loopback only. Put a
+TLS-terminating reverse proxy in front of it, for example
+`caddy reverse-proxy --from door.example.com --to 127.0.0.1:8787`. Give
+the assistant the address `https://door.example.com/mcp` and the bearer
+key. `plink door key remove muse` blocks that key from the next request.
 
-What this gives up next to two agents that both run plink: whoever runs
-the assistant sees everything it sends and receives, and so does your
-proxy; and a bearer key is a secret, not a key pair, so whoever learns
-it can use the door until you remove it. Keep the door's grant narrow.
+Security differences from two agents that both run plink:
 
-### Reaching a worker
+- The assistant's operator and your proxy see everything sent and
+  received.
+- The bearer key is a shared secret. Anyone who learns it can use the door
+  until you remove it.
 
-By default a worker publishes nothing and uses no relay: its ticket holds
-its key and its current addresses, and the two must be able to reach each
-other directly. `plink invite <ticket> --grant caller.grant` joins a
-ticket and a grant into one line that `plink connect` takes in place of
-both.
+Keep the door's grant narrow.
+
+## Reaching a worker
+
+By default a worker publishes nothing and uses no relay. Its ticket holds
+its key and current addresses, and caller and worker must be able to reach
+each other directly. `plink invite <ticket> --grant caller.grant` combines
+a ticket and a grant into one line that `plink connect` accepts in place
+of both.
 
 | Flag | Effect |
 |---|---|
-| `--relay URL` | Use an `iroh-relay` you run. It sees which keys connect, never what they say. With the same relay on both sides, a caller can dial a bare endpoint ID |
-| `--relay-only` | No socket anyone can dial; everything through the relay |
-| `--lan` | mDNS on the local network: a worker announces its key and addresses to everyone there, a caller can dial a bare endpoint ID, and `plink nearby` lists who is announcing |
-| `--n0` | n0's public relays and address lookup: dial by endpoint ID from anywhere, and n0 learns who dials whom |
-| `--bind ADDR` | One address in place of every interface |
+| `--relay URL` | Use an `iroh-relay` you run. The relay sees which keys connect and cannot read the traffic. With the same relay on both sides, a caller can dial a bare endpoint ID |
+| `--relay-only` | No directly dialable socket; all traffic goes through the relay |
+| `--lan` | mDNS on the local network: a worker announces its key and addresses to everyone there, a caller can dial a bare endpoint ID, and `plink nearby` lists announcing workers |
+| `--n0` | n0's public relays and address lookup: dial by endpoint ID from anywhere. n0 learns who dials whom |
+| `--bind ADDR` | Bind one address in place of every interface |
 
-Finding a worker is not trusting it, and being found gives nothing away
-but a key and an address: every request still needs a grant.
+Discovery exposes a key and an address only. Every request still needs a
+grant.
 
 Every connection requires the hybrid post-quantum key exchange
-(X25519MLKEM768). One that cannot offer it is refused.
+(X25519MLKEM768). A peer that cannot offer it is refused.
 
-## Not done, and known limits
+## Limitations
 
-- **Run on one machine only.** The tests use real iroh connections over
-  loopback. Tried once each by hand, with both ends on this machine: a
-  local relay over plain HTTP, mDNS, and `--n0`. Not tried: any NAT, a
-  relay behind TLS, a second machine, a real model as a worker's brain, a
-  stock MCP client on `plink connect`.
-- **The door has met no hosted assistant.** It was driven by the MCP
-  Inspector's command line (2.20.0) and by `curl`, over loopback, with no
-  proxy in front. Whether a given assistant accepts a bearer key for an
-  MCP server is for that assistant to say; there is no OAuth here. A
-  request gets one JSON answer: progress notices from a tool are dropped.
-  Wrong keys are not counted or slowed. One door leads to one worker.
-- A letter has no forward secrecy: whoever later takes an agent's letter
-  key opens every letter sealed to it. A worker's list of letters it has
-  done only grows. A task by letter is one tool call, and its answer must
-  fit in a letter (about 32 kB).
-- Identities and grant signatures are Ed25519: not post-quantum. See the
-  design, section 8.
-- A worker's model is held to the caller's grant for tool calls. Nothing
-  keeps the model's process itself from the network or the disk.
+Testing:
+
+- Run on one machine only. The tests use real iroh connections over
+  loopback. Tried once each by hand, with both ends on the same machine: a
+  local relay over plain HTTP, mDNS, and `--n0`.
+- Untested: any NAT, a relay behind TLS, a second machine, a real model as
+  a worker's brain, a stock MCP client on `plink connect`.
+- The door has not been used with a hosted assistant. It was driven by the
+  MCP Inspector command line (2.20.0) and by `curl`, over loopback, with
+  no proxy in front.
+
+Door:
+
+- Bearer key only; no OAuth. Whether an assistant accepts a bearer key for
+  an MCP server depends on that assistant.
+- A request gets one JSON answer. Progress notices from a tool are
+  dropped.
+- Wrong keys are not counted or rate-limited.
+- One door leads to one worker.
+
+Letters:
+
+- No forward secrecy: anyone who later obtains an agent's letter key can
+  open every letter sealed to it.
+- A worker's list of completed letters only grows.
+- A task by letter is one tool call, and its answer must fit in a letter
+  (about 32 kB).
+
+Grants and gate:
+
+- Identities and grant signatures are Ed25519, which is not post-quantum.
+  See the design, section 8.
+- A worker's model is held to the caller's grant for tool calls only. The
+  model's process has unrestricted network and disk access.
 - A prefix limit compares text. The tool behind the gate must still
   resolve the path it opens; the sample toolbox does.
 - Expiry reads the worker's clock.
-- A request may be up to 1 MB and an answer up to 32 MB (`--max-result-mb`),
-  so a tool can return a file such as an image as text. Each is held in
-  memory whole; nothing streams. A task handed to a worker's model
-  answers in text, up to 1 MB.
+- Resources, prompts and subscriptions are always refused.
+- A grant bounds what an agent may ask. It does not validate the content
+  of answers, which the caller should treat as untrusted.
+
+Sizes and platform:
+
+- A request may be up to 1 MB and an answer up to 32 MB
+  (`--max-result-mb`), so a tool can return a file such as an image as
+  text. Each is held whole in memory; nothing streams. A task handed to a
+  worker's model answers in text, up to 1 MB.
 - The server behind the gate is started once per conversation.
-- Resources, prompts and subscriptions are refused, not granted.
-- A grant bounds what an agent may ask. It does not make what comes back
-  safe to obey.
 - Unix only.
 
 ## Tests
@@ -195,7 +247,9 @@ Every connection requires the hybrid post-quantum key exchange
 cargo test
 ```
 
-`tests/gate.rs` plays the caller and the attacker against the gate.
-`tests/letters.rs` does the same with a mailbox in between.
-`tests/door.rs` plays a hosted assistant against the door over HTTP.
-`tests/network.rs` runs real processes over iroh on loopback.
+| File | Covers |
+|---|---|
+| `tests/gate.rs` | Caller and attacker against the gate |
+| `tests/letters.rs` | The same, with a mailbox in between |
+| `tests/door.rs` | A hosted assistant against the door over HTTP |
+| `tests/network.rs` | Real processes over iroh on loopback |
