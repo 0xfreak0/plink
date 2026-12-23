@@ -1,0 +1,96 @@
+//! The caller's side: to an MCP client this is a stdio MCP server; what it
+//! does is add the grant to each request and carry the lines to a worker.
+
+use anyhow::Result;
+use serde_json::{Map, Value};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+
+use crate::audit::Audit;
+use crate::lines::{read_line, write_line};
+use crate::{GRANT_META, strict};
+
+/// Adds the grant to a request, and notes a tool call in the caller's own
+/// record. Anything else is returned as it came, so that the gate, not
+/// this proxy, is what refuses a malformed line.
+fn with_grant(line: String, grant: &str, asked: Option<&Audit>) -> String {
+    let Ok(Value::Object(mut msg)) = strict::parse(&line) else {
+        return line;
+    };
+    if !(msg.contains_key("method") && msg.contains_key("id")) {
+        return line;
+    }
+    let call = msg["method"] == "tools/call";
+    let params = msg
+        .entry("params")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Some(params) = params.as_object_mut() else {
+        return line;
+    };
+    if let Some(asked) = asked.filter(|_| call) {
+        let mut entry = Map::new();
+        entry.insert(
+            "tool".into(),
+            params.get("name").cloned().unwrap_or_default(),
+        );
+        entry.insert(
+            "arguments".into(),
+            params.get("arguments").cloned().unwrap_or_default(),
+        );
+        let _ = asked.record(entry);
+    }
+    let meta = params
+        .entry("_meta")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Some(meta) = meta.as_object_mut() else {
+        return line;
+    };
+    meta.insert(GRANT_META.to_owned(), grant.into());
+    Value::Object(msg).to_string()
+}
+
+/// Carries an MCP conversation between a local client (`input`, `output`)
+/// and a worker (`send`, `recv`). Ends when the worker closes, or when the
+/// client has closed and the worker has answered everything.
+pub async fn proxy<I, O, S, R>(
+    input: I,
+    mut output: O,
+    mut send: S,
+    recv: R,
+    grant: &str,
+    asked: Option<&Audit>,
+) -> Result<()>
+where
+    I: AsyncRead + Unpin,
+    O: AsyncWrite + Unpin,
+    S: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
+    let up = async {
+        let mut input = BufReader::new(input);
+        let mut buf = Vec::new();
+        while let Some(line) = read_line(&mut input, &mut buf).await? {
+            if line.trim().is_empty() {
+                continue;
+            }
+            write_line(&mut send, &with_grant(line, grant, asked)).await?;
+        }
+        send.shutdown().await?;
+        anyhow::Ok(())
+    };
+    let down = async {
+        let mut recv = BufReader::new(recv);
+        let mut buf = Vec::new();
+        while let Some(line) = read_line(&mut recv, &mut buf).await? {
+            write_line(&mut output, &line).await?;
+        }
+        anyhow::Ok(())
+    };
+    tokio::pin!(up, down);
+    tokio::select! {
+        done = &mut down => done,
+        sent = &mut up => {
+            sent?;
+            down.await
+        }
+    }
+}
