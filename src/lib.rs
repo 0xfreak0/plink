@@ -4,6 +4,7 @@
 pub mod audit;
 pub mod client;
 pub mod connect;
+pub mod door;
 pub mod gate;
 pub mod grant;
 pub mod ledger;

@@ -14,6 +14,9 @@ biscuit-auth = "7.1"
 clap = { version = "4", features = ["derive", "env"] }
 hex = "0.4"
 hpke = "0.15"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 iroh = "1.7"
 iroh-mdns-address-lookup = "0.6"
 iroh-tickets = "1"
@@ -27,6 +30,7 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "net", "sync", "time", "signal"] }
 
 [dev-dependencies]
+reqwest = { version = "0.13", default-features = false }
 tempfile = "3"
 
 [profile.release]

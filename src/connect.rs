@@ -9,25 +9,34 @@ use crate::audit::Audit;
 use crate::lines::{read_line, write_line};
 use crate::{GRANT_META, strict};
 
-/// Adds the grant to a request, and notes a tool call in the caller's own
-/// record. Anything else is returned as it came, so that the gate, not
-/// this proxy, is what refuses a malformed line.
-fn with_grant(line: String, grant: &str, asked: Option<&Audit>) -> String {
-    let Ok(Value::Object(mut msg)) = strict::parse(&line) else {
-        return line;
-    };
-    if !(msg.contains_key("method") && msg.contains_key("id")) {
-        return line;
-    }
-    let call = msg["method"] == "tools/call";
+/// Puts the grant in a request's `_meta`, and notes a tool call in the
+/// caller's own record, under `who` when several callers share it.
+/// `false` if the request is shaped so that there is nowhere to put it.
+pub fn present(
+    msg: &mut Map<String, Value>,
+    grant: &str,
+    asked: Option<&Audit>,
+    who: Option<&str>,
+) -> bool {
+    let call = msg.get("method").is_some_and(|m| m == "tools/call");
     let params = msg
         .entry("params")
         .or_insert_with(|| Value::Object(Map::new()));
     let Some(params) = params.as_object_mut() else {
-        return line;
+        return false;
     };
+    let meta = params
+        .entry("_meta")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Some(meta) = meta.as_object_mut() else {
+        return false;
+    };
+    meta.insert(GRANT_META.to_owned(), grant.into());
     if let Some(asked) = asked.filter(|_| call) {
         let mut entry = Map::new();
+        if let Some(who) = who {
+            entry.insert("key".into(), who.into());
+        }
         entry.insert(
             "tool".into(),
             params.get("name").cloned().unwrap_or_default(),
@@ -38,14 +47,21 @@ fn with_grant(line: String, grant: &str, asked: Option<&Audit>) -> String {
         );
         let _ = asked.record(entry);
     }
-    let meta = params
-        .entry("_meta")
-        .or_insert_with(|| Value::Object(Map::new()));
-    let Some(meta) = meta.as_object_mut() else {
+    true
+}
+
+/// Adds the grant to a request. Anything else is returned as it came, so
+/// that the gate, not this proxy, is what refuses a malformed line.
+fn with_grant(line: String, grant: &str, asked: Option<&Audit>) -> String {
+    let Ok(Value::Object(mut msg)) = strict::parse(&line) else {
         return line;
     };
-    meta.insert(GRANT_META.to_owned(), grant.into());
-    Value::Object(msg).to_string()
+    let request = msg.contains_key("method") && msg.contains_key("id");
+    if request && present(&mut msg, grant, asked, None) {
+        Value::Object(msg).to_string()
+    } else {
+        line
+    }
 }
 
 /// Carries an MCP conversation between a local client (`input`, `output`)
