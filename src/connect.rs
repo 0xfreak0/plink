@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::audit::Audit;
-use crate::lines::{read_line, write_line};
+use crate::lines::{MAX_REQUEST, read_line, write_line};
 use crate::{GRANT_META, strict};
 
 /// Puts the grant in a request's `_meta`, and notes a tool call in the
@@ -74,6 +74,7 @@ pub async fn proxy<I, O, S, R>(
     recv: R,
     grant: &str,
     asked: Option<&Audit>,
+    max_result: usize,
 ) -> Result<()>
 where
     I: AsyncRead + Unpin,
@@ -84,7 +85,7 @@ where
     let up = async {
         let mut input = BufReader::new(input);
         let mut buf = Vec::new();
-        while let Some(line) = read_line(&mut input, &mut buf).await? {
+        while let Some(line) = read_line(&mut input, &mut buf, MAX_REQUEST).await? {
             if line.trim().is_empty() {
                 continue;
             }
@@ -96,7 +97,7 @@ where
     let down = async {
         let mut recv = BufReader::new(recv);
         let mut buf = Vec::new();
-        while let Some(line) = read_line(&mut recv, &mut buf).await? {
+        while let Some(line) = read_line(&mut recv, &mut buf, max_result).await? {
             write_line(&mut output, &line).await?;
         }
         anyhow::Ok(())

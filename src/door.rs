@@ -47,7 +47,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::audit::Audit;
 use crate::connect::present;
-use crate::lines::{MAX_LINE, read_line, write_line};
+use crate::lines::{MAX_REQUEST, read_line, write_line};
 use crate::strict;
 
 /// The one path the door answers on.
@@ -79,6 +79,8 @@ pub struct Config {
     pub origins: Vec<String>,
     /// How long one request may take.
     pub timeout: Duration,
+    /// Longest answer taken from the worker.
+    pub max_result: usize,
 }
 
 pub struct Door {
@@ -220,6 +222,7 @@ struct Conversation {
     dial: Dial,
     live: Option<Live>,
     waiting: HashMap<u64, Waiting>,
+    max_result: usize,
     /// An older client's `initialize` and what followed it. A server of
     /// that era will not answer until it has seen them, so they are sent
     /// again when the conversation has to be opened anew.
@@ -250,11 +253,14 @@ impl Conversation {
         }
         let wire = (self.dial)().await.map_err(|e| format!("{e:#}"))?;
         let (tx, lines) = mpsc::channel(64);
+        let max = self.max_result;
         tokio::spawn(async move {
             let mut reader = BufReader::new(wire.read);
             let mut buf = Vec::new();
             loop {
-                let line = read_line(&mut reader, &mut buf).await.ok().flatten();
+                // An answer over the limit ends the conversation: there
+                // is no telling whose it was.
+                let line = read_line(&mut reader, &mut buf, max).await.ok().flatten();
                 let last = line.is_none();
                 if tx.send(line).await.is_err() || last {
                     break;
@@ -512,6 +518,7 @@ impl Door {
                     dial: self.dial.clone(),
                     live: None,
                     waiting: HashMap::new(),
+                    max_result: self.config.max_result,
                     handshake: Vec::new(),
                 };
                 tokio::spawn(conversation.run(inbox));
@@ -558,7 +565,10 @@ impl Door {
                 .insert(header::ALLOW, HeaderValue::from_static("POST"));
             return response;
         }
-        let body = match Limited::new(request.into_body(), MAX_LINE).collect().await {
+        let body = match Limited::new(request.into_body(), MAX_REQUEST)
+            .collect()
+            .await
+        {
             Ok(body) => body.to_bytes(),
             Err(_) => {
                 return refuse(

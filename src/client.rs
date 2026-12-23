@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 
 use crate::GRANT_META;
-use crate::lines::{read_line, write_line};
+use crate::lines::{MAX_RESULT, read_line, write_line};
 
 pub struct Remote<R, W> {
     reader: BufReader<R>,
@@ -47,7 +47,7 @@ where
         });
         write_line(&mut self.writer, &request.to_string()).await?;
         loop {
-            let line = read_line(&mut self.reader, &mut self.buf)
+            let line = read_line(&mut self.reader, &mut self.buf, MAX_RESULT)
                 .await?
                 .context("the other side closed before answering")?;
             let mut reply: Value =

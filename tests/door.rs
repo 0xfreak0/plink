@@ -73,6 +73,7 @@ impl World {
                 .brain
                 .map(|script| vec!["sh".into(), "-c".into(), script]),
             brain_timeout: Duration::from_secs(30),
+            max_result: plink::lines::MAX_RESULT,
         })
         .unwrap();
         let terms = Terms {
@@ -116,6 +117,7 @@ impl World {
             grant,
             origins: options.origins.iter().map(|o| o.to_string()).collect(),
             timeout: options.timeout,
+            max_result: plink::lines::MAX_RESULT,
         };
         let (bound, serve) = Door::open(config, dial)
             .unwrap()
@@ -674,4 +676,21 @@ fn client() -> Client {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     Client::new()
+}
+
+#[tokio::test]
+async fn an_answer_the_size_of_a_file_comes_back_over_http() {
+    let w = World::new(Options {
+        tools: &["read_file"],
+        ..Options::default()
+    })
+    .await;
+    let big = "0123456789abcdef".repeat(3 * 65536);
+    fs::write(w.dir.path().join("files/big.txt"), &big).unwrap();
+    let (status, back) = w.call("read_file", json!({"path": "big.txt"})).await;
+    assert!(
+        status == StatusCode::OK && back == big,
+        "{} bytes came back",
+        back.len()
+    );
 }

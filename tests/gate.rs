@@ -105,6 +105,7 @@ fn open(dir: &Path, owner: &PrivateKey, id: &str, brain: Option<&str>) -> Arc<Ga
         ],
         brain: brain.map(|script| vec!["sh".to_owned(), "-c".to_owned(), script.to_owned()]),
         brain_timeout: Duration::from_secs(30),
+        max_result: plink::lines::MAX_RESULT,
     })
     .unwrap()
 }
@@ -147,7 +148,7 @@ impl Wire {
 
     async fn ask_raw(&mut self, line: &str) -> Value {
         write_line(&mut self.write, line).await.unwrap();
-        let line = read_line(&mut self.read, &mut self.buf)
+        let line = read_line(&mut self.read, &mut self.buf, plink::lines::MAX_RESULT)
             .await
             .unwrap()
             .unwrap();
@@ -798,4 +799,50 @@ async fn the_task_tool_is_listed_and_needs_its_own_right() {
             .unwrap(),
         "hello"
     );
+}
+
+#[tokio::test]
+async fn an_answer_the_size_of_a_file_comes_back_whole() {
+    let worker = Worker::new(None);
+    let caller = agent();
+    let token = worker.grant(&caller, tools(&["read_file"]));
+    // Five megabytes: a photograph, as text.
+    let big = "0123456789abcdef".repeat(5 * 65536);
+    fs::write(worker.dir.path().join("files/big.txt"), &big).unwrap();
+    let back = worker
+        .call(&caller, &token, "read_file", path("big.txt"))
+        .await
+        .unwrap();
+    assert!(back == big, "{} bytes came back", back.len());
+}
+
+#[tokio::test]
+async fn a_request_over_the_limit_is_refused_and_the_next_one_is_served() {
+    let worker = Worker::new(None);
+    let caller = agent();
+    let token = worker.grant(&caller, tools(&["echo"]));
+    let mut wire = Wire::open(&worker, &caller);
+
+    let huge =
+        json!({"name": "echo", "arguments": {"text": "x".repeat(plink::lines::MAX_REQUEST)}});
+    let reply = wire.ask("tools/call", huge, Some(&token)).await;
+    assert_eq!(
+        reply["error"]["code"],
+        -32600,
+        "{}",
+        &reply.to_string()[..200.min(reply.to_string().len())]
+    );
+    assert!(
+        worker.record().is_empty(),
+        "nothing of it was read as a request"
+    );
+
+    let reply = wire
+        .ask(
+            "tools/call",
+            json!({"name": "echo", "arguments": {"text": "still here"}}),
+            Some(&token),
+        )
+        .await;
+    assert_eq!(reply["result"]["content"][0]["text"], "still here");
 }

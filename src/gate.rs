@@ -26,7 +26,7 @@ use crate::audit::Audit;
 use crate::client::Remote;
 use crate::grant::{Call, Grant};
 use crate::ledger::{self, Ledger};
-use crate::lines::{read_line, write_line};
+use crate::lines::{MAX_REQUEST, read_line, too_long, write_line};
 use crate::server::text_result;
 use crate::{GRANT_META, PEER_META, strict};
 
@@ -51,6 +51,8 @@ pub struct Config {
     /// The command that runs the worker's model on a delegated task.
     pub brain: Option<Vec<String>>,
     pub brain_timeout: Duration,
+    /// Longest answer taken from the server behind the gate.
+    pub max_result: usize,
 }
 
 pub struct Gate {
@@ -74,6 +76,8 @@ enum Origin {
 enum Event {
     /// A line from the caller; `None` when the caller has finished.
     Caller(Option<String>),
+    /// A request over the size limit, already thrown away.
+    TooLong(Origin),
     /// A line from the MCP server; `None` when it has gone.
     Server(Option<String>),
     BrainOpen {
@@ -258,8 +262,21 @@ impl Gate {
         let (events, mut inbox) = mpsc::channel(256);
         // Stopped when the session ends, so that the caller's stream is
         // let go of then and not at the next line it sends.
-        let _caller = StopOnDrop(pump(reader, events.clone(), Event::Caller));
-        let _server = StopOnDrop(pump(stdout, events.clone(), Event::Server));
+        let max_result = self.config.max_result;
+        let _caller = StopOnDrop(pump(
+            reader,
+            events.clone(),
+            MAX_REQUEST,
+            Event::Caller,
+            || Some(Event::TooLong(Origin::Caller)),
+        ));
+        let _server = StopOnDrop(pump(
+            stdout,
+            events.clone(),
+            max_result,
+            Event::Server,
+            || None,
+        ));
         let mut session = Session {
             gate: self,
             peer,
@@ -312,7 +329,9 @@ impl Drop for StopOnDrop {
 fn pump<R>(
     reader: R,
     events: mpsc::Sender<Event>,
+    max: usize,
     wrap: impl Fn(Option<String>) -> Event + Send + 'static,
+    long: impl Fn() -> Option<Event> + Send + 'static,
 ) -> JoinHandle<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -321,10 +340,23 @@ where
         let mut reader = BufReader::new(reader);
         let mut buf = Vec::new();
         loop {
-            // A read error or an over-long line ends the stream like a close.
-            let line = read_line(&mut reader, &mut buf).await.ok().flatten();
-            let last = line.is_none();
-            if events.send(wrap(line)).await.is_err() || last {
+            let (event, last) = match read_line(&mut reader, &mut buf, max).await {
+                Ok(Some(line)) => (wrap(Some(line)), false),
+                // A line over the limit has been skipped. Whoever sent a
+                // request is told; an answer has nobody it can be pinned
+                // on, so the stream ends as if it had closed.
+                Err(e) if too_long(&e) => match long() {
+                    Some(event) => (event, false),
+                    None => {
+                        eprintln!(
+                            "plink: an answer longer than {max} bytes was dropped (--max-result-mb)"
+                        );
+                        (wrap(None), true)
+                    }
+                },
+                Ok(None) | Err(_) => (wrap(None), true),
+            };
+            if events.send(event).await.is_err() || last {
                 break;
             }
         }
@@ -364,6 +396,10 @@ impl<W: AsyncWrite + Unpin> Session<W> {
             match event {
                 Event::Caller(Some(line)) => self.request(Origin::Caller, &line).await?,
                 Event::Caller(None) => self.caller_open = false,
+                Event::TooLong(origin) => {
+                    let why = format!("REFUSED: a request longer than {MAX_REQUEST} bytes");
+                    self.error(&origin, Value::Null, -32600, &why).await?
+                }
                 Event::Server(Some(line)) => self.answer(&line).await?,
                 Event::Server(None) => break,
                 Event::BrainOpen { task, conn, tx } => {
@@ -760,11 +796,9 @@ async fn brain_run(
                 }
                 let _ = write.shutdown().await;
             });
-            pump(read, events.clone(), move |line| Event::Brain {
-                task,
-                conn,
-                line,
-            });
+            let line = move |line| Event::Brain { task, conn, line };
+            let long = move || Some(Event::TooLong(Origin::Brain { task, conn }));
+            pump(read, events.clone(), MAX_REQUEST, line, long);
         }
     };
     let work = async {
