@@ -75,6 +75,12 @@ pub struct Terms {
     pub prefix: Vec<(String, String, String)>,
     /// `(tool, pointers)`: the tool may be given no argument outside these.
     pub only_args: Vec<(String, Vec<String>)>,
+    /// The most bytes one call's arguments may come to, written out as
+    /// JSON. With a budget of calls this bounds the total.
+    pub max_bytes: Option<u64>,
+    /// `(tool, types)`: every content block the tool is given must be of
+    /// one of these media types.
+    pub content: Vec<(String, Vec<String>)>,
     /// A budget of tool calls.
     pub calls: Option<u64>,
     pub expires: Option<SystemTime>,
@@ -171,6 +177,21 @@ fn block(terms: &Terms, first: bool, holder: Option<&Holder>) -> Result<(BlockBu
                 ("tool", tool.as_str().into()),
                 ("pointers", strings(pointers)),
             ]),
+            none(),
+        )?;
+    }
+    if let Some(max) = terms.max_bytes {
+        let max = i64::try_from(max).context("the size limit is too large")?;
+        b = b.code_with_params(
+            "check if listing(true) or bytes($n), $n <= {max};",
+            params([("max", max.into())]),
+            none(),
+        )?;
+    }
+    for (tool, types) in &terms.content {
+        b = b.code_with_params(
+            "check all tool({tool}), content_type($m), {types}.contains($m);",
+            params([("tool", tool.as_str().into()), ("types", strings(types))]),
             none(),
         )?;
     }
@@ -369,6 +390,13 @@ impl Grant {
             }
             a = a.fact(fact("arg_path", vec![pointer.into()]))?;
         }
+        if call.tool.is_some() {
+            let bytes = i64::try_from(written_len(call.arguments))?;
+            a = a.fact(fact("bytes", vec![bytes.into()]))?;
+            for kind in content_types(call.arguments).map_err(|e| anyhow!(e))? {
+                a = a.fact(fact("content_type", vec![kind.as_str().into()]))?;
+            }
+        }
         for (budget, spent) in call.spent {
             let spent = i64::try_from(*spent)?;
             a = a.fact(fact("spent", vec![budget.as_str().into(), spent.into()]))?;
@@ -378,6 +406,138 @@ impl Grant {
         a = a.code("allow if listing(true); allow if tool($t), right($t); deny if true;")?;
         Ok(a.build(&self.token)?.authorize().map(|_| ()))
     }
+}
+
+/// How long a value is when written out as JSON, without writing it.
+fn written_len(value: &Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // Counting cannot fail.
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
+}
+
+/// What the first bytes of some well-known formats say they are.
+fn sniff(start: &[u8]) -> Option<&'static str> {
+    Some(match start {
+        [0x89, b'P', b'N', b'G', ..] => "image/png",
+        [0xff, 0xd8, 0xff, ..] => "image/jpeg",
+        [b'G', b'I', b'F', b'8', ..] => "image/gif",
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => "image/webp",
+        [b'%', b'P', b'D', b'F', ..] => "application/pdf",
+        _ => return None,
+    })
+}
+
+/// One MCP content block, as the media type it claims and its bytes.
+pub struct Block {
+    pub kind: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Reads the MCP content blocks in a call's `content` argument: text,
+/// image, audio and embedded resource. A block whose bytes are plainly
+/// some other well-known format than it says is refused, so that a limit
+/// on types means what it says for those formats.
+pub fn content_blocks(arguments: &Value) -> Result<Vec<Block>, String> {
+    use base64::Engine;
+    let decode = |data: &Value| {
+        base64::engine::general_purpose::STANDARD
+            .decode(data.as_str().ok_or("a content block has no data")?)
+            .map_err(|_| "a content block's data is not Base64".to_owned())
+    };
+    let blocks = match arguments.get("content") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(blocks)) => blocks,
+        Some(_) => return Err("\"content\" is a list of content blocks".to_owned()),
+    };
+    let mut out = Vec::new();
+    for block in blocks {
+        let text = |v: &Value| v.as_str().map(|s| s.as_bytes().to_vec());
+        let (kind, bytes) = match block["type"].as_str() {
+            Some("text") => (
+                "text/plain".to_owned(),
+                text(&block["text"]).ok_or("a text block has no text")?,
+            ),
+            Some("image" | "audio") => (
+                block["mimeType"]
+                    .as_str()
+                    .ok_or("a content block has no mimeType")?
+                    .to_owned(),
+                decode(&block["data"])?,
+            ),
+            Some("resource") => {
+                let resource = &block["resource"];
+                match text(&resource["text"]) {
+                    Some(bytes) => (
+                        resource["mimeType"]
+                            .as_str()
+                            .unwrap_or("text/plain")
+                            .to_owned(),
+                        bytes,
+                    ),
+                    None => (
+                        resource["mimeType"]
+                            .as_str()
+                            .unwrap_or("application/octet-stream")
+                            .to_owned(),
+                        decode(&resource["blob"])?,
+                    ),
+                }
+            }
+            _ => return Err("a content block is text, image, audio or resource".to_owned()),
+        };
+        let plain = kind.len() <= 100
+            && kind
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/.+-".contains(&b));
+        if !plain {
+            return Err("a content block's mimeType is not a media type".to_owned());
+        }
+        let is = sniff(&bytes);
+        let known = [
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp",
+            "application/pdf",
+        ];
+        if (is.is_some() || known.contains(&kind.as_str())) && is != Some(kind.as_str()) {
+            return Err(format!("a content block says it is {kind} and is not"));
+        }
+        out.push(Block { kind, bytes });
+    }
+    Ok(out)
+}
+
+fn content_types(arguments: &Value) -> Result<BTreeSet<String>, String> {
+    Ok(content_blocks(arguments)?
+        .into_iter()
+        .map(|b| b.kind)
+        .collect())
 }
 
 fn refusal(e: error::Token, tool: Option<&str>) -> String {

@@ -4,9 +4,12 @@ use std::io;
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Longest request accepted from a caller. It is read before its grant
-/// can be checked, so it is kept small.
-pub const MAX_REQUEST: usize = 1 << 20;
+/// Longest request accepted by default. A request may carry files, and it
+/// is read whole before its grant can be checked: a worker that lets
+/// strangers connect may want this lower.
+pub const MAX_REQUEST: usize = 16 << 20;
+/// Longest request a worker's own model may make of the gate.
+pub const MAX_BRAIN_REQUEST: usize = 1 << 20;
 /// Longest answer accepted by default. An answer may carry a file, such
 /// as an image, as text.
 pub const MAX_RESULT: usize = 32 << 20;

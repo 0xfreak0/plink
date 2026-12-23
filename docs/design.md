@@ -443,7 +443,7 @@ building, and it is a narrower case than the earlier note made.
 
 ## 10. What is built
 
-One binary, about 5,700 lines, and 3,000 of tests.
+One binary, about 6,000 lines, and 3,400 of tests.
 
 1. `serve` and `connect` over iroh 1.7 with post-quantum required, no
    n0 lookup unless asked for, a relay given by address, an allow-list
@@ -465,6 +465,14 @@ One binary, about 5,700 lines, and 3,000 of tests.
    metadata documents, dynamic client registration, the authorization
    code grant with PKCE, refresh. The owner approves with a one-time
    pairing code from the command line.
+9. Files with a task: `task` takes MCP content blocks beside its
+   prompt and returns the files its model leaves behind as content
+   blocks. Nothing new goes on the wire; a file is Base64 in a JSON
+   line, as MCP has it, so the limits on a line were raised (16 MB in,
+   32 MB back) and nothing streams. A grant can bound the bytes of a
+   call and the media types of its content, as two more Biscuit checks
+   against facts the gate states (`bytes`, `content_type`). A worker
+   that does not know those facts fails such a grant closed.
 
 How far each has been run:
 
@@ -482,6 +490,9 @@ How far each has been run:
   with the MCP Inspector's command line (2.20.0), which opened with the
   older `initialize` handshake, listed tools, called one and was
   refused another.
+- Files with a task: by automated tests, over iroh between processes
+  on one machine, with a shell script standing in for a model that
+  makes pictures. No model that makes pictures has been tried.
 - The door's OAuth: by automated tests that play a client and several
   attackers over HTTP, and once by hand with the MCP TypeScript SDK's
   client (1.32.3), which was refused, found the metadata, registered,

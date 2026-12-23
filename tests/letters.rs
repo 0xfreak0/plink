@@ -33,6 +33,7 @@ fn gate(dir: &Path, owner: &PrivateKey, id: &str, server: &[&str]) -> Arc<Gate> 
         brain: None,
         brain_timeout: Duration::from_secs(30),
         max_result: plink::lines::MAX_RESULT,
+        max_request: plink::lines::MAX_REQUEST,
     })
     .unwrap()
 }
@@ -382,7 +383,7 @@ async fn a_mailbox_has_limits() {
     let post = |letter: String| json!({"to": bob.id, "letter": letter});
 
     let too_large = link
-        .call("post", post("x".repeat(64 * 1024 + 1)))
+        .call("post", post("x".repeat(plink::letter::MAX_LETTER + 1)))
         .await
         .unwrap();
     assert!(client::text(&too_large).unwrap_err().contains("at most"));
@@ -418,4 +419,44 @@ async fn a_worker_throws_away_letters_that_are_not_tasks() {
     assert_eq!(w.worker_looks().await, 0);
     assert!(w.collect(&w.worker).await.is_empty());
     assert!(!w.dir.path().join("worker/letters-done").exists());
+}
+
+#[tokio::test]
+async fn a_letter_can_carry_a_file_and_bring_one_back() {
+    let mut w = World::new();
+    let caller = w.agent("caller");
+    w.publish(&w.worker).await;
+    w.publish(&caller).await;
+    let grant = w.grant(
+        &caller,
+        Terms {
+            tools: vec!["echo".into()],
+            max_bytes: Some(400_000),
+            ..Terms::default()
+        },
+    );
+    // A third of a megabyte: ten times what a letter used to hold.
+    let file = "0123456789abcdef".repeat(20_000);
+    let task = post::task("echo", json!({"text": file}), &grant);
+    post::send(&mut w.link(&caller), &caller.postbox, &w.worker.id, task)
+        .await
+        .unwrap();
+    // One over the grant's limit is refused by the worker, by letter.
+    let task = post::task("echo", json!({"text": "x".repeat(400_001)}), &grant);
+    post::send(&mut w.link(&caller), &caller.postbox, &w.worker.id, task)
+        .await
+        .unwrap();
+
+    assert_eq!(w.worker_looks().await, 2);
+    let replies = w.collect(&caller).await;
+    assert_eq!(replies.len(), 2);
+    assert!(
+        answer(&replies[0]).unwrap() == file,
+        "the file came back whole"
+    );
+    let refusal = answer(&replies[1]).unwrap_err();
+    assert!(
+        refusal.starts_with("REFUSED") && refusal.contains("bytes"),
+        "{refusal}"
+    );
 }

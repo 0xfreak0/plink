@@ -101,6 +101,28 @@ call the model makes through that socket is checked against the caller's
 grant and charged to the caller's budget. The worker's own permissions are
 not used.
 
+A task can carry files and earlier conversation, and bring files back.
+Beside `prompt`, `task` takes `content`: a list of MCP content blocks
+(text, image, audio, embedded resource). The command starts in an empty
+directory of its own. What was attached is in `in/`, under names the gate
+chose (`in/01.png`, `in/02.txt`), and is listed at the end of the prompt.
+Up to 16 files it leaves in `out/`, 16 MB in all, go back with its answer
+as content blocks: a picture as an image, the rest as resources.
+
+A grant can bound what a call may be handed:
+
+```sh
+./plink grant issue ... --tool task --calls 20 \
+    --max-bytes 5000000 \
+    --content task:text/plain,image/png,image/jpeg
+```
+
+`--max-bytes` is the most one call's arguments may come to, attachments
+included; with `--calls` it bounds the total. `--content` names the media
+types a tool's content blocks may be. A block that says it is a PNG, JPEG,
+GIF, WebP or PDF is refused if its first bytes say otherwise; any other
+type is the caller's word.
+
 ## Mailbox: tasks for an offline agent
 
 A mailbox stores sealed letters. It is an MCP server, so it runs behind a
@@ -262,8 +284,9 @@ Letters:
 - No forward secrecy: anyone who later obtains an agent's letter key can
   open every letter sealed to it.
 - A worker's list of completed letters only grows.
-- A task by letter is one tool call, and its answer must fit in a letter
-  (about 32 kB).
+- A task by letter is one tool call. The call and its answer must each fit
+  in a letter (8 MB sealed, so a file of about 3 MB), and a mailbox holds
+  at most 24 MB for one agent.
 
 Grants and gate:
 
@@ -280,10 +303,19 @@ Grants and gate:
 
 Sizes and platform:
 
-- A request may be up to 1 MB and an answer up to 32 MB
-  (`--max-result-mb`), so a tool can return a file such as an image as
-  text. Each is held whole in memory; nothing streams. A task handed to a
-  worker's model answers in text, up to 1 MB.
+- A request may be up to 16 MB (`--max-request-mb` on a worker) and an
+  answer up to 32 MB (`--max-result-mb`), so a file such as an image can
+  go either way as Base64 text. Each is held whole in memory; nothing
+  streams, and there is no resuming a transfer that breaks.
+- A request is read whole before its grant is checked, so a caller who is
+  let connect can make a worker hold `--max-request-mb` of memory per
+  conversation whatever its grant says. Lower it on a worker that uses
+  `--allow-any`.
+- The record keeps a string over 4 kB as its length and SHA-256, not its
+  text.
+- Files to and from a worker's model have been tried only with shell
+  scripts standing in for the model. Its process is not sandboxed: the
+  directory it starts in is a convenience, not a wall.
 - The server behind the gate is started once per conversation.
 - Unix only.
 

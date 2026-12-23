@@ -31,8 +31,9 @@ type LetterSecret = <XWing as Kem>::PrivateKey;
 type LetterPublic = <XWing as Kem>::PublicKey;
 type Encapped = <XWing as Kem>::EncappedKey;
 
-/// Largest sealed letter, as text.
-pub const MAX_LETTER: usize = 64 * 1024;
+/// Largest sealed letter, as text. A letter is posted as one request, so
+/// this stays under the default limit on a request.
+pub const MAX_LETTER: usize = 8 << 20;
 const INFO: &[u8] = b"plink letter 1";
 const CARD: &[u8] = b"plink letter key 1";
 
