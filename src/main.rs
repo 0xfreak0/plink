@@ -285,6 +285,21 @@ struct Serve {
     /// Seconds a delegated task may take.
     #[arg(long, default_value_t = 600)]
     brain_timeout: u64,
+    /// Pass this environment variable on to the model (repeatable), such
+    /// as GEMINI_API_KEY. Whatever is passed, a misled model can leak.
+    #[arg(long, value_name = "NAME", requires = "brain")]
+    brain_env: Vec<String>,
+    /// Let the model read this file or directory (repeatable).
+    #[arg(long, value_name = "PATH", requires = "brain")]
+    brain_read: Vec<PathBuf>,
+    /// Let the model read and change this file or directory (repeatable).
+    #[arg(long, value_name = "PATH", requires = "brain")]
+    brain_write: Vec<PathBuf>,
+    /// Do not limit which files the model can open: it can then read
+    /// everything you can, this worker's key included. For a command
+    /// that brings its own sandbox, or a system without Landlock.
+    #[arg(long, requires = "brain", conflicts_with_all = ["brain_read", "brain_write"])]
+    brain_unsandboxed: bool,
     /// The largest request to take from a caller, in megabytes. It is
     /// read whole before its grant is checked; lower it for a worker
     /// that lets strangers connect.
@@ -564,6 +579,23 @@ async fn serve(args: Serve) -> Result<()> {
         }),
         _ => None,
     };
+    let sandbox = plink::brain::Sandbox {
+        env: args.brain_env,
+        read: args.brain_read,
+        write: args.brain_write,
+        unsandboxed: args.brain_unsandboxed,
+    };
+    let sandbox = if args.brain.is_some() {
+        if sandbox.unsandboxed {
+            eprintln!(
+                "plink: the worker's model is not confined: it can read every file you can \
+                 (--brain-unsandboxed)"
+            );
+        }
+        sandbox.checked()?
+    } else {
+        sandbox
+    };
     let gate = Gate::open(Config {
         dir: args.home.dir,
         worker: key.public().to_string(),
@@ -575,6 +607,7 @@ async fn serve(args: Serve) -> Result<()> {
         brain_timeout: Duration::from_secs(args.brain_timeout),
         max_result: args.reach.max_result(),
         max_request: args.max_request_mb << 20,
+        sandbox,
     })?;
     let endpoint = net::endpoint(key, &reach, true).await?;
     let ticket = net::ticket(&endpoint, &reach).await?;

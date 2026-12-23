@@ -101,6 +101,28 @@ call the model makes through that socket is checked against the caller's
 grant and charged to the caller's budget. The worker's own permissions are
 not used.
 
+The command reads text written by others, so it is kept from the rest of
+the machine. It gets `PATH`, `LANG`, `LC_ALL` and `TZ` and no other
+environment variable of the worker's, and an empty directory of its own
+as working directory, `HOME` and `TMPDIR`. On Linux it can read system
+files (`/usr`, `/lib`, certificates, resolver settings) and write that
+directory, and can open nothing else: not your home directory, not the
+worker's key or record, not the files the worker's own tools serve. Name
+what it needs:
+
+```sh
+./plink serve ... --brain 'gemini -p' \
+    --brain-env GEMINI_API_KEY \
+    --brain-read ~/.config/my-agent \
+    --brain-write ~/pictures/out -- ...
+```
+
+A program outside the system directories, such as one installed under your
+home directory, has to be named with `--brain-read` or it cannot start.
+Where the worker cannot confine the command (not Linux, or a kernel older
+than 6.2) it refuses to start with `--brain`. `--brain-unsandboxed` runs
+the command anyway, able to read everything you can.
+
 A task can carry files and earlier conversation, and bring files back.
 Beside `prompt`, `task` takes `content`: a list of MCP content blocks
 (text, image, audio, embedded resource). The command starts in an empty
@@ -292,8 +314,18 @@ Grants and gate:
 
 - Identities and grant signatures are Ed25519, which is not post-quantum.
   See the design, section 8.
-- A worker's model is held to the caller's grant for tool calls only. The
-  model's process has unrestricted network and disk access.
+- A worker's model is confined to its own directory and what the operator
+  names, on Linux 6.2 or later only. The confinement does not cover:
+  - the network: the process can connect anywhere, so whatever it can
+    read (its API key, the caller's attachments, anything named with
+    `--brain-read`) a misled model can send away;
+  - memory, processor time, the number of processes, or how much it
+    writes to its own directory, short of the task's time limit;
+  - other processes of the same user before Linux 6.12, which it can
+    signal.
+- The confinement was tried with shell scripts told to misbehave, on one
+  kernel (7.3). No real agent program has been run inside it, and one may
+  need paths named before it starts.
 - A prefix limit compares text. The tool behind the gate must still
   resolve the path it opens; the sample toolbox does.
 - Expiry reads the worker's clock.
@@ -314,8 +346,7 @@ Sizes and platform:
 - The record keeps a string over 4 kB as its length and SHA-256, not its
   text.
 - Files to and from a worker's model have been tried only with shell
-  scripts standing in for the model. Its process is not sandboxed: the
-  directory it starts in is a convenience, not a wall.
+  scripts standing in for the model.
 - The server behind the gate is started once per conversation.
 - Unix only.
 

@@ -34,6 +34,7 @@ fn gate(dir: &Path, owner: &PrivateKey, id: &str, server: &[&str]) -> Arc<Gate> 
         brain_timeout: Duration::from_secs(30),
         max_result: plink::lines::MAX_RESULT,
         max_request: plink::lines::MAX_REQUEST,
+        sandbox: Default::default(),
     })
     .unwrap()
 }

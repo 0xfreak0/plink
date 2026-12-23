@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::audit::Audit;
+use crate::brain::Sandbox;
 use crate::client::Remote;
 use crate::grant::{Block, Call, Grant, content_blocks};
 use crate::ledger::{self, Ledger};
@@ -58,6 +59,8 @@ pub struct Config {
     pub max_result: usize,
     /// Longest request taken from a caller.
     pub max_request: usize,
+    /// What the worker's model may see of this machine.
+    pub sandbox: Sandbox,
 }
 
 pub struct Gate {
@@ -734,9 +737,10 @@ impl<W: AsyncWrite + Unpin> Session<W> {
         self.next += 1;
         let task = self.next;
         let limit = self.gate.config.brain_timeout;
+        let sandbox = self.gate.config.sandbox.clone();
         let events = self.events.clone();
         let run = tokio::spawn(async move {
-            let result = brain_run(task, &brain, &prompt, blocks, limit, &events)
+            let result = brain_run(task, &brain, &sandbox, &prompt, blocks, limit, &events)
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = events.send(Event::BrainDone { task, result }).await;
@@ -771,7 +775,8 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> std::io::Result<Self> {
         let name = format!("plink-{}", hex::encode(rand::random::<[u8; 8]>()));
-        let path = std::env::temp_dir().join(name);
+        // In full, because the model is confined by path.
+        let path = std::env::temp_dir().canonicalize()?.join(name);
         std::fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path))
     }
@@ -880,6 +885,7 @@ fn collect_out(out: &std::path::Path) -> Result<Vec<Value>> {
 async fn brain_run(
     task: u64,
     command: &[String],
+    sandbox: &Sandbox,
     prompt: &str,
     blocks: Vec<Block>,
     limit: Duration,
@@ -908,15 +914,17 @@ async fn brain_run(
     drop(blocks);
     let prompt = prompt.as_str();
     let (program, args) = command.split_first().context("no brain command")?;
-    let mut child = Command::new(program)
-        .args(args)
-        .current_dir(&work)
+    let mut command = sandbox.command(program, args, &work);
+    command
         .env("PLINK_MCP_SOCKET", &socket)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+        .stdout(Stdio::piped());
+    // Dropped when the task ends, however it ends, taking with it
+    // whatever the model started.
+    let mut running = sandbox
+        .spawn(&mut command, &scratch.0)
         .with_context(|| format!("starting {program}"))?;
+    let child = &mut running.child;
     let mut stdin = child.stdin.take().context("the model has no stdin")?;
     let stdout = child.stdout.take().context("the model has no stdout")?;
 

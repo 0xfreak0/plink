@@ -21,6 +21,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 iroh = "1.7"
 iroh-mdns-address-lookup = "0.6"
 iroh-tickets = "1"
+libc = "0.2"
 n0-future = "0.3.2"
 noq = { version = "1.7", features = ["ring-ml-kem"] }
 oxide-auth = "0.6"
@@ -38,3 +39,7 @@ tempfile = "3"
 
 [profile.release]
 lto = "thin"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
+seccompiler = "0.5"
