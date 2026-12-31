@@ -6,6 +6,8 @@ minor version may change commands, flags and stored formats.
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-31
+
 ### Added
 
 - `--out FILE` on `door key new`, `door pair` and `door add` writes the
@@ -133,6 +135,7 @@ read or do what its grant did not allow.
 - A model answer over the limit was cut short or hung until the timeout.
 - Key files are created whole or not at all.
 
-[Unreleased]: https://github.com/0xfreak0/plink/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/0xfreak0/plink/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/0xfreak0/plink/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/0xfreak0/plink/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/0xfreak0/plink/releases/tag/v0.1.0
