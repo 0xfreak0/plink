@@ -43,9 +43,12 @@ allowed and one refused call. It needs no network.
 - A change in behaviour needs a test that fails without it. For anything
   that refuses a call, add the test to `tests/gate.rs` or `tests/door.rs`
   from the attacker's side.
-- Update `README.md` when a command, flag or limit changes, and add a line
-  to `CHANGELOG.md`.
-- README prose: state facts, commands and limits. No marketing language.
+- When a command, flag or limit changes, update the page under `docs/`
+  that covers it (`guide.md`, `door.md`, `deploy.md`, `limits.md`) and add
+  a line to `CHANGELOG.md`. The README is the short version; keep it
+  short.
+- Documentation prose: state facts, commands and limits. No marketing
+  language.
 
 ## Security
 

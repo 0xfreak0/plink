@@ -1,7 +1,7 @@
 # plink: design
 
 Status: sections 4 and 10 are built. What has been verified is listed
-in the README. Written 2026-12-23; versions and links
+in [limits.md](limits.md). Written 2026-12-23; versions and links
 were checked that day. Where a claim was not checked against its
 source, it says so.
 

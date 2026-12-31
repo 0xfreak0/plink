@@ -69,7 +69,8 @@ PLINK_SERVER=/usr/local/bin/plink toolbox --files /var/lib/plink/files
   another machine, use `0.0.0.0:47474` and set `PLINK_REACH` as in
   [step 5](#5-a-relay-if-door-and-worker-are-apart).
 - For a worker with a model of its own, add `--brain` and its flags to
-  `ExecStart` in the unit. See the README, "A worker with its own model".
+  `ExecStart` in the unit. See
+  [guide.md](guide.md#a-worker-with-its-own-model).
 
 ```sh
 sudo systemctl enable --now plink-worker
@@ -258,7 +259,8 @@ sudo systemctl enable --now plink-mailbox
 ```
 
 Each agent then needs a grant on the mailbox, signed with the keeper's
-key. See the README, "Mailbox". Hosted assistants cannot use the mailbox:
+key. See [guide.md](guide.md#mailbox-tasks-for-an-offline-agent). Hosted
+assistants cannot use the mailbox:
 they reach only the door.
 
 ## What to watch
