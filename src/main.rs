@@ -165,6 +165,8 @@ enum DoorCommand {
         /// `door grant`.
         #[arg(long)]
         grant: Option<PathBuf>,
+        #[command(flatten)]
+        out: SecretOut,
     },
     /// Take away everything an assistant got by pairing under this label.
     /// It is refused from the next request on.
@@ -219,6 +221,8 @@ enum DoorCommand {
         oauth: bool,
         #[command(flatten)]
         limits: Limits,
+        #[command(flatten)]
+        out: SecretOut,
     },
     /// Shut one assistant out, in one step: its key, what it got by
     /// pairing, and its grant. It is refused from its next request.
@@ -227,6 +231,63 @@ enum DoorCommand {
         #[command(flatten)]
         home: Home,
     },
+}
+
+#[derive(Args)]
+struct SecretOut {
+    /// Write the key or code to this new file, readable by its owner
+    /// alone, and print nothing. A file that exists is not written over.
+    #[arg(long, value_name = "FILE")]
+    out: Option<PathBuf>,
+}
+
+impl SecretOut {
+    /// Makes the file, if one was named, before the secret is made: a
+    /// file that cannot be made then costs nothing.
+    fn open(self) -> Result<SecretSink> {
+        let file = match self.out {
+            Some(path) => {
+                let file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .with_context(|| path.display().to_string())?;
+                Some((file, path))
+            }
+            None => None,
+        };
+        Ok(SecretSink { file, given: false })
+    }
+}
+
+/// Where a new key or pairing code goes: the file named with `--out`, or
+/// standard output.
+struct SecretSink {
+    file: Option<(fs::File, PathBuf)>,
+    given: bool,
+}
+
+impl SecretSink {
+    fn give(mut self, secret: &str) -> Result<()> {
+        match &mut self.file {
+            Some((file, path)) => {
+                writeln!(file, "{secret}").with_context(|| path.display().to_string())?
+            }
+            None => println!("{secret}"),
+        }
+        self.given = true;
+        Ok(())
+    }
+}
+
+impl Drop for SecretSink {
+    /// A command that failed leaves no empty file behind.
+    fn drop(&mut self) {
+        if let (Some((_, path)), false) = (&self.file, self.given) {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -241,6 +302,8 @@ enum DoorKeyCommand {
         /// `door grant`.
         #[arg(long)]
         grant: Option<PathBuf>,
+        #[command(flatten)]
+        out: SecretOut,
     },
     /// List the labels of the keys on file.
     List {
@@ -1076,14 +1139,20 @@ fn door_grant(dir: &Path, label: &str, file: &Path) -> Result<()> {
 
 async fn door_command(command: DoorCommand) -> Result<()> {
     let (worker, home, reach, grant, listen, allow_origin, timeout, public_url) = match command {
-        DoorCommand::Pair { label, home, grant } => {
+        DoorCommand::Pair {
+            label,
+            home,
+            grant,
+            out,
+        } => {
             existing_home(&home, "a door")?;
+            let out = out.open()?;
             // The grant first: a code is not printed for a label whose
             // grant was refused.
             if let Some(file) = grant {
                 door_grant(&home.dir, &label, &file)?;
             }
-            println!("{}", plink::oauth::pair(&home.dir, &label)?);
+            out.give(&plink::oauth::pair(&home.dir, &label)?)?;
             return Ok(());
         }
         DoorCommand::Unpair { label, home } => {
@@ -1110,6 +1179,7 @@ async fn door_command(command: DoorCommand) -> Result<()> {
             owner_key: key,
             oauth,
             limits,
+            out,
         } => {
             anyhow::ensure!(!limits.tool.is_empty(), "name at least one --tool");
             anyhow::ensure!(
@@ -1126,6 +1196,7 @@ async fn door_command(command: DoorCommand) -> Result<()> {
             let door = net::secret_key(&home.dir)?.public().to_string();
             let token = grant::issue(&owner_key(&key)?, &holder(&door)?, &terms)?;
             let invite = format!("plink:{worker}#{token}");
+            let out = out.open()?;
             // The key before the grant: a label that already has a key
             // is refused, and keeps the grant it had.
             let secret = if oauth {
@@ -1140,7 +1211,7 @@ async fn door_command(command: DoorCommand) -> Result<()> {
             };
             let id = grant::ids(&token)?.pop().unwrap_or_default();
             eprintln!("plink: {label} acts under grant {id}");
-            println!("{secret}");
+            out.give(&secret)?;
             return Ok(());
         }
         DoorCommand::Remove { label, home } => {
@@ -1173,7 +1244,12 @@ async fn door_command(command: DoorCommand) -> Result<()> {
             }
             return Ok(());
         }
-        DoorCommand::Key(DoorKeyCommand::New { label, home, grant }) => {
+        DoorCommand::Key(DoorKeyCommand::New {
+            label,
+            home,
+            grant,
+            out,
+        }) => {
             // Checked before the key is made and kept after, so that a
             // refused grant leaves no key, and a label that already has
             // a key keeps the grant it had.
@@ -1185,11 +1261,12 @@ async fn door_command(command: DoorCommand) -> Result<()> {
             if let Some(text) = &text {
                 door::check_grant(text, &door)?;
             }
+            let out = out.open()?;
             let key = door::new_key(&home.dir, &label)?;
             if let Some(text) = &text {
                 door::set_grant(&home.dir, &label, text, &door)?;
             }
-            println!("{key}");
+            out.give(&key)?;
             return Ok(());
         }
         DoorCommand::Key(DoorKeyCommand::List { home }) => {

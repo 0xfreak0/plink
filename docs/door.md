@@ -14,6 +14,11 @@ plink door run <ticket> --dir door --grant door.grant
 # {"id":"<door id>","listen":"127.0.0.1:8787","path":"/mcp","ready":true}
 ```
 
+`door key new`, `door pair` and `door add` print the key or code on
+standard output, where a terminal's scrollback, a recording or a CI log
+keeps it. With `--out FILE` they write it to a new file with mode 0600
+and print nothing. A file that already exists is refused.
+
 The door speaks plain HTTP and binds to loopback only. Put a
 TLS-terminating reverse proxy in front of it, for example
 `caddy reverse-proxy --from door.example.com --to 127.0.0.1:8787`. Give

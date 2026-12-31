@@ -150,6 +150,7 @@ plink door add claude <worker ticket or ID> --dir /var/lib/plink/door \
 | `--max-bytes N` | 4 MB | Largest arguments for one call, attachments included |
 | `--max-handoffs N` | 0 | The door cannot hand the grant on |
 | `--oauth` | off | Print a pairing code in place of a bearer key |
+| `--out FILE` | off | Write the key or code to a new file with mode 0600 and print nothing |
 
 Other limits are those of `plink grant issue`: `--arg`, `--arg-prefix`,
 `--only-args`, `--content`.
