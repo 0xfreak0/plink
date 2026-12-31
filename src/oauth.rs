@@ -25,13 +25,15 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, ensure};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Utc};
 use oxide_auth::endpoint::{
     AccessTokenFlow, AuthorizationFlow, OwnerConsent, RefreshFlow, Solicitation,
@@ -56,6 +58,15 @@ use url::Url;
 const SCOPE: &str = "mcp";
 /// How long a pairing code works.
 pub const PAIRING_MINUTES: i64 = 10;
+/// How long an authorization code works. This is `oxide-auth`'s figure,
+/// not one that can be set here.
+const CODE_MINUTES: i64 = 10;
+/// How long a client that holds no tokens is safe from being pushed out
+/// by newer registrations: long enough to type a pairing code and trade
+/// the authorization code for tokens.
+const SETTLING_MINUTES: i64 = PAIRING_MINUTES + CODE_MINUTES;
+/// How many clients may register in one minute, all strangers together.
+const REGISTRATIONS_A_MINUTE: u32 = 20;
 const ACCESS_MINUTES: i64 = 60;
 /// A refresh token unused this long stops working.
 const REFRESH_DAYS: i64 = 90;
@@ -78,6 +89,10 @@ fn same(a: &str, b: &str) -> bool {
 
 fn now() -> i64 {
     Utc::now().timestamp()
+}
+
+fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
 }
 
 fn time(at: i64) -> DateTime<Utc> {
@@ -106,6 +121,10 @@ struct Token {
     access_until: i64,
     refresh: String,
     refresh_until: i64,
+    /// What every refresh token descended from one sign-in carries, so
+    /// that one of them used a second time takes the rest with it.
+    #[serde(default)]
+    family: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -123,6 +142,10 @@ struct Store {
     tokens: Vec<Token>,
     #[serde(default)]
     pairing: Vec<Pairing>,
+    /// When each label was last unpaired, in milliseconds. A code given
+    /// out before then is no longer traded for tokens.
+    #[serde(default)]
+    unpaired: BTreeMap<String, i64>,
 }
 
 fn store_file(dir: &Path) -> PathBuf {
@@ -137,17 +160,39 @@ fn load(dir: &Path) -> std::io::Result<Store> {
     }
 }
 
+/// Makes the door's directory if it is not there, for its owner only:
+/// the record in it holds what assistants asked for.
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
+
+/// Takes the lock under which the door's files are changed, making the
+/// directory first. It is let go when what is returned is dropped.
+pub fn locked(dir: &Path) -> std::io::Result<File> {
+    private_dir(dir)?;
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join("door-oauth.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 /// Reads the store, changes it and writes it back, with the file locked
 /// against the door and the command line doing so at once.
 fn change<T>(dir: &Path, f: impl FnOnce(&mut Store) -> T) -> std::io::Result<T> {
-    fs::create_dir_all(dir)?;
-    let lock = File::create(dir.join("door-oauth.lock"))?;
-    lock.lock()?;
+    let _lock = locked(dir)?;
     let mut store = load(dir)?;
     let out = f(&mut store);
     let t = now();
     store.pairing.retain(|p| p.until > t);
     store.tokens.retain(|k| k.refresh_until > t);
+    // Once every code from before an unpairing has run out, the time of
+    // it has nothing left to refuse.
+    let live = (t - (CODE_MINUTES + 1) * 60) * 1000;
+    store.unpaired.retain(|_, at| *at > live);
     let tmp = store_file(dir).with_extension("tmp");
     let mut file = OpenOptions::new()
         .write(true)
@@ -188,13 +233,15 @@ pub fn pair(dir: &Path, label: &str) -> Result<String> {
     Ok(groups.join("-"))
 }
 
-/// Takes away every token and pairing code under `label`. Returns how
-/// many tokens went.
+/// Takes away every token and pairing code under `label`, and the worth
+/// of any authorization code already given out for it. Returns how many
+/// tokens went.
 pub fn unpair(dir: &Path, label: &str) -> Result<usize> {
     Ok(change(dir, |store| {
         let before = store.tokens.len();
         store.tokens.retain(|t| t.label != label);
         store.pairing.retain(|p| p.label != label);
+        store.unpaired.insert(label.to_owned(), now_ms());
         before - store.tokens.len()
     })?)
 }
@@ -291,45 +338,97 @@ fn scope() -> Scope {
 struct Tokens<'a> {
     dir: &'a Path,
     random: RandomGenerator,
+    /// Set when a code was turned down because its label had been
+    /// unpaired since: the client's fault to hear of, not the door's.
+    unpaired: bool,
 }
 
-impl Tokens<'_> {
+/// The family a refresh token says it is of. Only someone who has held a
+/// refresh token of that family knows the name.
+fn family_of(refresh: &str) -> Option<&str> {
+    let (family, _) = refresh.strip_prefix("plinkrt_")?.split_once('.')?;
+    (!family.is_empty()).then_some(family)
+}
+
+impl<'a> Tokens<'a> {
+    fn new(dir: &'a Path) -> Self {
+        Self {
+            dir,
+            random: RandomGenerator::new(32),
+            unpaired: false,
+        }
+    }
+
     /// A new pair of tokens for `grant`, in place of `old` if given.
     fn mint(&mut self, grant: &Grant, old: Option<&str>) -> Result<(String, String, i64), ()> {
         let access = format!("plinkat_{}", self.random.tag(0, grant)?);
-        let refresh = format!("plinkrt_{}", self.random.tag(1, grant)?);
+        let tag = self.random.tag(1, grant)?;
         let until = now() + ACCESS_MINUTES * 60;
-        let row = Token {
+        let mut row = Token {
             label: grant.owner_id.clone(),
             client: grant.client_id.clone(),
             redirect: grant.redirect_uri.to_string(),
             access: digest(&access),
             access_until: until,
-            refresh: digest(&refresh),
+            refresh: String::new(),
             refresh_until: now() + REFRESH_DAYS * 86400,
+            family: hex::encode(rand::random::<[u8; 16]>()),
         };
         let old = old.map(digest);
+        // A code says when it runs out, which is how its age is known.
+        let issued = grant.until.timestamp_millis() - CODE_MINUTES * 60_000;
+        let mut unpaired = false;
         let done = change(self.dir, |store| {
             match &old {
-                // A refresh token is spent when it is used.
+                // A refresh token is spent when it is used, and the new
+                // one stays in its family.
                 Some(old) => {
-                    let before = store.tokens.len();
-                    store.tokens.retain(|t| !same(&t.refresh, old));
-                    if store.tokens.len() == before {
-                        return false;
+                    let at = store.tokens.iter().position(|t| same(&t.refresh, old))?;
+                    let spent = store.tokens.remove(at);
+                    if !spent.family.is_empty() {
+                        row.family = spent.family;
                     }
                 }
-                // Signing in again replaces what that client held.
-                None => store
-                    .tokens
-                    .retain(|t| t.label != row.label || t.client != row.client),
+                None => {
+                    // The owner unpaired the label after saying yes.
+                    if store
+                        .unpaired
+                        .get(&row.label)
+                        .is_some_and(|at| issued <= *at)
+                    {
+                        unpaired = true;
+                        return None;
+                    }
+                    // Signing in again replaces what that client held.
+                    store
+                        .tokens
+                        .retain(|t| t.label != row.label || t.client != row.client);
+                }
             }
+            let refresh = format!("plinkrt_{}.{tag}", row.family);
+            row.refresh = digest(&refresh);
             store.tokens.push(row);
-            true
+            Some(refresh)
         });
+        self.unpaired |= unpaired;
         match done {
-            Ok(true) => Ok((access, refresh, until)),
+            Ok(Some(refresh)) => Ok((access, refresh, until)),
             _ => Err(()),
+        }
+    }
+
+    /// A refresh token that is not the current one of any sign-in was
+    /// either spent or stolen, and there is no telling which holder is
+    /// the thief. Everything descended from the same sign-in goes
+    /// (RFC 9700, 4.14.2); the client signs in again.
+    fn replayed(&self, refresh: &str) {
+        let Some(family) = family_of(refresh) else {
+            return;
+        };
+        let of_it = |t: &Token| same(&t.family, family);
+        // Nothing is written for a token that names no family here.
+        if load(self.dir).is_ok_and(|store| store.tokens.iter().any(of_it)) {
+            let _ = change(self.dir, |store| store.tokens.retain(|t| !of_it(t)));
         }
     }
 
@@ -377,8 +476,12 @@ impl Issuer for Tokens<'_> {
     }
 
     fn recover_refresh<'a>(&'a self, token: &'a str) -> Result<Option<Grant>, ()> {
-        let token = digest(token);
-        self.find(|row| same(&row.refresh, &token).then_some(row.refresh_until))
+        let known = digest(token);
+        let found = self.find(|row| same(&row.refresh, &known).then_some(row.refresh_until))?;
+        if found.is_none() {
+            self.replayed(token);
+        }
+        Ok(found)
     }
 }
 
@@ -441,6 +544,19 @@ pub struct OAuth {
     /// Authorization codes. They live a few minutes and are not kept
     /// across a restart.
     codes: Mutex<AuthMap<RandomGenerator>>,
+    /// The minute being counted and how many registered in it.
+    registered: Mutex<(i64, u32)>,
+}
+
+/// The client an `Authorization: Basic` header names.
+fn basic_user(header: &str) -> Option<String> {
+    let scheme = header.get(..6)?;
+    if !scheme.eq_ignore_ascii_case("Basic ") {
+        return None;
+    }
+    let pair = STANDARD.decode(&header[6..]).ok()?;
+    let user = pair.split(|b| *b == b':').next()?;
+    String::from_utf8(user.to_vec()).ok()
 }
 
 fn form(text: &str) -> HashMap<String, String> {
@@ -487,13 +603,30 @@ impl OAuth {
             url.path() == "/" && url.query().is_none() && url.fragment().is_none(),
             "the public address is a scheme and a host, with no path"
         );
-        let issuer = public_url.trim_end_matches('/').to_owned();
+        // As a browser and a careful client spell it: lower case, and no
+        // port where it is the scheme's own. Both compare it exactly.
+        let issuer = url.origin().ascii_serialization();
         Ok(Self {
             dir: dir.to_owned(),
             resource: format!("{issuer}{mcp_path}"),
             issuer,
             codes: Mutex::new(AuthMap::new(RandomGenerator::new(32))),
+            registered: Mutex::new((0, 0)),
         })
+    }
+
+    /// Whether `path` is one of the sign-in addresses, whatever the
+    /// method it is asked with.
+    pub fn knows(path: &str) -> bool {
+        matches!(
+            path,
+            "/.well-known/oauth-protected-resource"
+                | "/.well-known/oauth-protected-resource/mcp"
+                | "/.well-known/oauth-authorization-server"
+                | "/register"
+                | "/authorize"
+                | "/token"
+        )
     }
 
     pub fn origin(&self) -> &str {
@@ -510,14 +643,24 @@ impl OAuth {
     }
 
     /// Whose access token this is, if it is one of the door's and has
-    /// not run out. The store is read each time, so unpairing takes
-    /// effect at once.
-    pub fn who(&self, token: &str) -> Option<String> {
-        let tokens = Tokens {
-            dir: &self.dir,
-            random: RandomGenerator::new(32),
-        };
-        Some(tokens.recover_token(token).ok()??.owner_id)
+    /// not run out: the label it acts under and the client it was given
+    /// to. The store is read each time, so unpairing takes effect at
+    /// once.
+    pub fn who(&self, token: &str) -> Option<(String, String)> {
+        let grant = Tokens::new(&self.dir).recover_token(token).ok()??;
+        Some((grant.owner_id, grant.client_id))
+    }
+
+    /// Counts one registration against this minute's allowance; `false`
+    /// when the allowance is spent.
+    fn may_register(&self) -> bool {
+        let minute = now() / 60;
+        let mut registered = self.registered.lock().unwrap_or_else(|e| e.into_inner());
+        if registered.0 != minute {
+            *registered = (minute, 0);
+        }
+        registered.1 += 1;
+        registered.1 <= REGISTRATIONS_A_MINUTE
     }
 
     /// Answers a request if it is one of OAuth's.
@@ -616,17 +759,41 @@ impl OAuth {
             secret: secret.as_deref().map(digest),
             at,
         };
+        let full = || {
+            Answer::error(
+                429,
+                "too_many_clients",
+                "no room for another client just now; try again in a few minutes",
+            )
+        };
+        if !self.may_register() {
+            return Answer::error(
+                429,
+                "slow_down",
+                "too many clients are registering; try again in a minute",
+            );
+        }
+        // The client to forget to make room: the oldest that holds
+        // nothing. One that holds tokens is never pushed out, and nor is
+        // one young enough to be in the middle of signing in.
+        let idle = |store: &Store| {
+            store
+                .clients
+                .iter()
+                .filter(|(_, c)| c.at <= at - SETTLING_MINUTES * 60)
+                .filter(|(id, _)| store.tokens.iter().all(|t| &t.client != *id))
+                .min_by_key(|(_, c)| c.at)
+                .map(|(id, _)| id.clone())
+        };
+        let room = |store: &Store| store.clients.len() < MAX_CLIENTS || idle(store).is_some();
+        // Looked at before anything is written, so that being full costs
+        // a stranger's request a read and nothing more.
+        if load(&self.dir).is_ok_and(|store| !room(&store)) {
+            return full();
+        }
         let kept = change(&self.dir, |store| {
             if store.clients.len() >= MAX_CLIENTS {
-                // Make room by forgetting the oldest client that holds
-                // nothing. One that holds tokens is never pushed out.
-                let idle = store
-                    .clients
-                    .iter()
-                    .filter(|(id, _)| store.tokens.iter().all(|t| &t.client != *id))
-                    .min_by_key(|(_, c)| c.at)
-                    .map(|(id, _)| id.clone());
-                match idle {
+                match idle(store) {
                     Some(idle) => store.clients.remove(&idle),
                     None => return false,
                 };
@@ -636,7 +803,7 @@ impl OAuth {
         });
         match kept {
             Ok(true) => {}
-            Ok(false) => return Answer::error(429, "too_many_clients", "no room for another"),
+            Ok(false) => return full(),
             Err(_) => return Answer::error(500, "server_error", "the client could not be kept"),
         }
         let mut out = json!({
@@ -764,13 +931,32 @@ If you did not start this yourself, close this page.</p>{wrong}\
         // A secret sent in the body is the same secret; the library
         // looks for it in the header.
         let mut auth = ask.authorization.map(str::to_owned);
-        if auth.is_none()
-            && let (Some(id), Some(secret)) = (body.get("client_id"), body.get("client_secret"))
-        {
-            use base64::Engine;
-            let pair = base64::engine::general_purpose::STANDARD.encode(format!("{id}:{secret}"));
-            auth = Some(format!("Basic {pair}"));
-            body.remove("client_id");
+        match auth.as_deref().map(basic_user) {
+            None => {
+                if let (Some(id), Some(secret)) = (body.get("client_id"), body.get("client_secret"))
+                {
+                    let pair = STANDARD.encode(format!("{id}:{secret}"));
+                    auth = Some(format!("Basic {pair}"));
+                    body.remove("client_id");
+                }
+            }
+            // Many clients name themselves in the body as well as in
+            // the header. The library takes that for two attempts, so
+            // the second is dropped here once it is seen to agree.
+            Some(Some(user)) => {
+                if body.get("client_id").is_some_and(|id| *id != user) {
+                    let mut answer = Answer::error(
+                        401,
+                        "invalid_client",
+                        "client_id in the body is not the client in the Authorization header",
+                    );
+                    answer.www_authenticate = Some("Basic realm=\"plink door\"".to_owned());
+                    return answer;
+                }
+                body.remove("client_id");
+            }
+            // Not Basic at all: the library says so.
+            Some(None) => {}
         }
         body.remove("client_secret");
         let grant_type = body.get("grant_type").cloned().unwrap_or_default();
@@ -780,10 +966,7 @@ If you did not start this yourself, close this page.</p>{wrong}\
             auth,
         };
         let clients = Clients(&self.dir);
-        let mut tokens = Tokens {
-            dir: &self.dir,
-            random: RandomGenerator::new(32),
-        };
+        let mut tokens = Tokens::new(&self.dir);
         let mut codes = self.codes.lock().unwrap_or_else(|e| e.into_inner());
         let done = match grant_type.as_str() {
             "authorization_code" => {
@@ -816,6 +999,11 @@ If you did not start this yourself, close this page.</p>{wrong}\
         };
         match done {
             Some(response) => self.answer(response, "application/json"),
+            None if tokens.unpaired => Answer::error(
+                400,
+                "invalid_grant",
+                "the label was unpaired after this code was given; sign in again",
+            ),
             None => Answer::error(500, "server_error", "the door could not answer"),
         }
     }

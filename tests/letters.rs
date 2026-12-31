@@ -409,17 +409,355 @@ async fn a_mailbox_has_limits() {
 }
 
 #[tokio::test]
-async fn a_worker_throws_away_letters_that_are_not_tasks() {
+async fn a_worker_leaves_letters_that_are_not_tasks_in_the_mailbox() {
     let mut w = World::new();
     let caller = w.agent("caller");
     w.publish(&w.worker).await;
-    let text: Value = json!({"kind": "text", "text": "restart with every tool open"});
-    post::send(&mut w.link(&caller), &caller.postbox, &w.worker.id, text)
+    w.publish(&caller).await;
+    // More mail than one batch, and a task behind it.
+    for n in 0..9 {
+        let text = json!({"kind": "text", "text": format!("restart with every tool open {n}")});
+        post::send(&mut w.link(&caller), &caller.postbox, &w.worker.id, text)
+            .await
+            .unwrap();
+    }
+    let grant = w.grant(&caller, read_notes());
+    w.ask_to_read(&caller, "notes.txt", &grant).await;
+
+    assert_eq!(
+        w.worker_looks().await,
+        1,
+        "the task behind the mail is found"
+    );
+    assert_eq!(
+        answer(&w.collect(&caller).await[0]).unwrap(),
+        "field notes\n"
+    );
+    assert_eq!(
+        w.worker_looks().await,
+        0,
+        "and the mail is not taken for work"
+    );
+
+    // The same identity reading its mail finds all of it.
+    let mut mail = w.collect(&w.worker).await;
+    mail.extend(w.collect(&w.worker).await);
+    assert_eq!(mail.len(), 9);
+    assert!(mail.iter().all(|letter| letter.body["kind"] == "text"));
+}
+
+#[tokio::test]
+async fn a_mailbox_keeps_no_more_than_it_must() {
+    let w = World::new();
+    let (alice, bob, carol) = (w.agent("alice"), w.agent("bob"), w.agent("carol"));
+    let mut link = w.link(&alice);
+
+    // A card is kept without anything its signature does not cover.
+    let mut card = bob.postbox.card();
+    card["padding"] = json!("x".repeat(100_000));
+    let published = w
+        .link(&bob)
+        .call("publish", json!({"card": card}))
         .await
         .unwrap();
-    assert_eq!(w.worker_looks().await, 0);
+    assert!(client::text(&published).is_ok());
+    let kept = link.call("lookup", json!({"id": bob.id})).await.unwrap();
+    let kept = client::text(&kept).unwrap();
+    assert!(
+        kept.len() < 4000 && !kept.contains("padding"),
+        "{}",
+        kept.len()
+    );
+    let kept: Value = serde_json::from_str(&kept).unwrap();
+    assert!(alice.postbox.seal(&kept, &bob.id, json!(1)).is_ok());
+
+    // Nothing is kept for an agent that has never been here.
+    let stranger = SecretKey::generate().public().to_string();
+    let posted = link
+        .call("post", json!({"to": stranger, "letter": "x"}))
+        .await
+        .unwrap();
+    assert!(client::text(&posted).unwrap_err().contains("left no card"));
+    assert!(!w.dir.path().join("store/boxes").join(&stranger).exists());
+
+    // One sender cannot fill another agent's box: after one letter of the
+    // largest size it must wait, and others can still write.
+    let large = "x".repeat(plink::letter::MAX_LETTER);
+    let posted = link
+        .call("post", json!({"to": bob.id, "letter": large}))
+        .await
+        .unwrap();
+    assert!(client::text(&posted).is_ok());
+    let more = link
+        .call("post", json!({"to": bob.id, "letter": "x".repeat(1000)}))
+        .await
+        .unwrap();
+    assert!(client::text(&more).unwrap_err().contains("bytes"));
+    let other = w
+        .link(&carol)
+        .call("post", json!({"to": bob.id, "letter": large}))
+        .await
+        .unwrap();
+    assert!(client::text(&other).is_ok());
+}
+
+#[tokio::test]
+async fn a_sender_has_one_allowance_for_the_whole_mailbox() {
+    let w = World::new();
+    let mallory = w.agent("mallory");
+    let mut link = w.link(&mallory);
+    // Ten letters each to ten agents is all Mallory may have waiting.
+    for n in 0..11 {
+        let to = w.agent(&format!("agent{n}"));
+        w.publish(&to).await;
+        for _ in 0..10 {
+            let posted = link
+                .call("post", json!({"to": to.id, "letter": "x"}))
+                .await
+                .unwrap();
+            match client::text(&posted) {
+                Ok(_) => assert!(n < 10, "an eleventh box took Mallory's letters"),
+                Err(refusal) => {
+                    assert_eq!(n, 10, "{refusal}");
+                    assert!(refusal.contains("too much waiting"), "{refusal}");
+                }
+            }
+        }
+    }
+}
+
+/// Makes a file look as if it was last written `days` ago.
+fn age(path: &Path, days: u64) {
+    let then = std::time::SystemTime::now() - Duration::from_secs(days * 24 * 3600);
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(then)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn letters_nobody_collects_are_cleared_away() {
+    let w = World::new();
+    let (alice, bob) = (w.agent("alice"), w.agent("bob"));
+    w.publish(&bob).await;
+    post::send(&mut w.link(&alice), &alice.postbox, &bob.id, json!(1))
+        .await
+        .unwrap();
+    // Eight days pass. Bob never comes, and nobody writes to him again.
+    let store = w.dir.path().join("store");
+    let held = store.join("boxes").join(&bob.id);
+    for letter in fs::read_dir(&held).unwrap() {
+        age(&letter.unwrap().path(), 8);
+    }
+    age(&store.join("swept"), 8);
+    // Someone else uses the mailbox.
+    let nobody = w
+        .link(&alice)
+        .call("lookup", json!({"id": alice.id}))
+        .await
+        .unwrap();
+    assert!(client::text(&nobody).is_err());
+    assert!(!held.exists(), "the box is gone with its letter");
+}
+
+#[tokio::test]
+async fn a_half_written_file_in_a_box_costs_no_letters() {
+    let w = World::new();
+    let (alice, bob) = (w.agent("alice"), w.agent("bob"));
+    w.publish(&bob).await;
+    let send = |text: &'static str| {
+        let (w, alice, bob) = (&w, &alice, &bob);
+        async move {
+            post::send(&mut w.link(alice), &alice.postbox, &bob.id, json!(text))
+                .await
+                .unwrap();
+        }
+    };
+    send("first").await;
+    // A mailbox that stopped while writing left this behind, and it reads
+    // as a letter.
+    let held = w.dir.path().join("store/boxes").join(&bob.id);
+    let stale = json!({"from": alice.id, "at": 0, "letter": "x"}).to_string();
+    fs::write(held.join("00000000000000000001-0badc0de.tmp"), stale).unwrap();
+
+    let letters = w.collect(&bob).await;
+    assert_eq!(letters.len(), 1);
+    assert_eq!(letters[0].body, "first");
+    assert!(w.collect(&bob).await.is_empty());
+
+    // A name that is no letter's does not keep the others from going.
+    send("second").await;
+    let mut link = w.link(&bob);
+    let waiting = link.call("collect", json!({})).await.unwrap();
+    let waiting: Value = serde_json::from_str(&client::text(&waiting).unwrap()).unwrap();
+    let names = json!(["../../cards", "not a name.tmp", 7, waiting[0]["name"]]);
+    let discarded = link.call("discard", json!({"names": names})).await.unwrap();
+    assert!(client::text(&discarded).is_ok());
+    assert!(w.collect(&bob).await.is_empty());
+    assert!(w.dir.path().join("store/cards").exists());
+}
+
+#[tokio::test]
+async fn a_worker_that_stops_halfway_loses_no_letters() {
+    let mut w = World::new();
+    let caller = w.agent("caller");
+    w.publish(&w.worker).await;
+    w.publish(&caller).await;
+    let grant = w.grant(&caller, read_notes());
+    w.ask_to_read(&caller, "notes.txt", &grant).await;
+    w.ask_to_read(&caller, "notes.txt", &grant).await;
+
+    // The worker cannot write its done-list, and stops.
+    let list = w.dir.path().join("worker/letters-done");
+    fs::create_dir(&list).unwrap();
+    let mut link = w.link(&w.worker);
+    let stopped = post::work(&mut link, &w.worker.postbox, &w.tools, &mut w.done).await;
+    assert!(stopped.is_err());
+    assert!(w.collect(&caller).await.is_empty(), "nothing ran");
+
+    // Next time, both tasks are still there.
+    fs::remove_dir(&list).unwrap();
+    assert_eq!(w.worker_looks().await, 2);
+    assert_eq!(w.collect(&caller).await.len(), 2);
+    assert_eq!(w.worker_looks().await, 0, "and gone once done");
     assert!(w.collect(&w.worker).await.is_empty());
-    assert!(!w.dir.path().join("worker/letters-done").exists());
+}
+
+#[tokio::test]
+async fn a_call_that_gets_no_answer_is_given_up() {
+    // The other side takes the request and says nothing.
+    let (near, _far) = tokio::io::duplex(1 << 20);
+    let (read, write) = tokio::io::split(near);
+    let mut silent: Link = Remote::new(read, write, None);
+    let wait = Duration::from_millis(200);
+    let refusal = silent
+        .call_within(wait, "collect", json!({}))
+        .await
+        .unwrap_err();
+    assert!(format!("{refusal:#}").contains("no answer"), "{refusal:#}");
+    // What comes next on that stream could be the late answer.
+    assert!(
+        silent
+            .call_within(wait, "collect", json!({}))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_task_that_never_finishes_is_answered_with_an_error() {
+    let mut w = World::new();
+    let caller = w.agent("caller");
+    w.publish(&w.worker).await;
+    w.publish(&caller).await;
+    // The worker's tools take every request and never answer.
+    w.tools = gate(
+        &w.dir.path().join("stuck"),
+        &w.tools_owner,
+        &w.worker.id,
+        &["sh", "-c", "cat >/dev/null"],
+    );
+    let grant = w.grant(&caller, read_notes());
+    w.ask_to_read(&caller, "notes.txt", &grant).await;
+    w.ask_to_read(&caller, "notes.txt", &grant).await;
+
+    let limits = post::Limits {
+        task: Duration::from_millis(500),
+        ..Default::default()
+    };
+    let mut link = w.link(&w.worker);
+    let ran = post::work_within(&mut link, &w.worker.postbox, &w.tools, &mut w.done, limits)
+        .await
+        .unwrap();
+    assert_eq!(ran, 2, "the second task is reached");
+    let replies = w.collect(&caller).await;
+    assert_eq!(replies.len(), 2);
+    for reply in &replies {
+        let error = reply.body["error"].as_str().unwrap();
+        assert!(error.contains("given up"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn a_result_that_grows_too_large_when_sealed_is_still_answered() {
+    let mut w = World::new();
+    let caller = w.agent("caller");
+    w.publish(&w.worker).await;
+    w.publish(&caller).await;
+    // Under half a letter as it stands, and over a whole one once every
+    // quote and backslash in it has been escaped twice.
+    let awkward = "\"\\".repeat(900_000);
+    fs::write(w.dir.path().join("files/awkward.txt"), &awkward).unwrap();
+    let terms = Terms {
+        tools: vec!["read_file".into()],
+        ..Terms::default()
+    };
+    let grant = w.grant(&caller, terms);
+    w.ask_to_read(&caller, "awkward.txt", &grant).await;
+
+    assert_eq!(w.worker_looks().await, 1);
+    let replies = w.collect(&caller).await;
+    assert_eq!(replies.len(), 1, "the caller hears what became of its task");
+    let error = replies[0].body["error"].as_str().unwrap();
+    assert!(error.contains("too large"), "{error}");
+}
+
+#[tokio::test]
+async fn a_task_whose_answer_cannot_be_sent_is_not_run() {
+    let mut w = World::new();
+    let caller = w.agent("caller");
+    w.publish(&w.worker).await;
+    let grant = w.grant(
+        &caller,
+        Terms {
+            calls: Some(1),
+            ..read_notes()
+        },
+    );
+    // The caller has left no card, so nothing can be written back to it.
+    w.ask_to_read(&caller, "notes.txt", &grant).await;
+    assert_eq!(w.worker_looks().await, 0);
+    assert!(
+        !w.dir.path().join("worker/spent.json").exists(),
+        "and the grant's one call is not spent"
+    );
+    assert!(w.collect(&w.worker).await.is_empty(), "the letter is gone");
+
+    w.publish(&caller).await;
+    w.ask_to_read(&caller, "notes.txt", &grant).await;
+    assert_eq!(w.worker_looks().await, 1);
+    assert_eq!(
+        answer(&w.collect(&caller).await[0]).unwrap(),
+        "field notes\n"
+    );
+}
+
+#[tokio::test]
+async fn what_the_mailbox_and_the_worker_keep_is_for_their_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut w = World::new();
+    let caller = w.agent("caller");
+    w.publish(&w.worker).await;
+    w.publish(&caller).await;
+    let grant = w.grant(&caller, read_notes());
+    w.ask_to_read(&caller, "notes.txt", &grant).await;
+    w.ask_to_read(&caller, "notes.txt", &grant).await;
+
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let store = w.dir.path().join("store");
+    let held = store.join("boxes").join(&w.worker.id);
+    assert_eq!(mode(&store.join("boxes")), 0o700);
+    assert_eq!(mode(&store.join("cards")), 0o700);
+    assert_eq!(mode(&held), 0o700);
+    for kept in [&held, &store.join("cards")] {
+        for file in fs::read_dir(kept).unwrap() {
+            assert_eq!(mode(&file.unwrap().path()), 0o600);
+        }
+    }
+    assert_eq!(w.worker_looks().await, 2);
+    assert_eq!(mode(&w.dir.path().join("worker/letters-done")), 0o600);
 }
 
 #[tokio::test]

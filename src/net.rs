@@ -8,11 +8,11 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::SocketAddr;
-use std::os::unix::fs::OpenOptionsExt;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -24,6 +24,7 @@ use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use iroh_tickets::endpoint::EndpointTicket;
 use n0_future::StreamExt;
 use rustls::crypto::CryptoProvider;
+use tokio::task::JoinSet;
 
 use crate::gate::Gate;
 
@@ -47,27 +48,67 @@ pub struct Reach {
     /// Use mDNS on the local network: a worker announces its key and
     /// addresses to everyone there, and a caller can dial a key it knows.
     pub lan: bool,
+    /// A port to listen on again, so that a ticket outlives a restart. If
+    /// it is taken, any port is used. Ignored with `bind` or `relay_only`.
+    pub port: Option<u16>,
+}
+
+/// Makes an agent's directory, closed to other users.
+pub fn private_dir(dir: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| dir.display().to_string())
+}
+
+/// Whether `dir` holds an agent's key. Commands that change a worker's or
+/// a door's state ask first, so that a mistyped directory is not quietly
+/// made into a new, unused one.
+pub fn is_home(dir: &Path) -> bool {
+    dir.join("key").is_file()
+}
+
+/// Writes a secret to `path` only if nothing is there, whole or not at
+/// all, readable by its owner alone. Says whether it was written.
+pub fn create_secret(path: &Path, text: &str) -> Result<bool> {
+    let name = path.display().to_string();
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let written = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        writeln!(file, "{text}")?;
+        file.sync_all()?;
+        // A hard link fails if the name is taken, so two first runs at
+        // once cannot each keep a different key.
+        match fs::hard_link(&tmp, path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
+    })();
+    let _ = fs::remove_file(&tmp);
+    written.with_context(|| name)
 }
 
 /// This agent's key, made on first use and kept in `dir/key`.
 pub fn secret_key(dir: &Path) -> Result<SecretKey> {
     let path = dir.join("key");
-    match fs::read_to_string(&path) {
-        Ok(text) => SecretKey::from_str(text.trim())
-            .map_err(|e| anyhow!("{}: not a key: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir)?;
-            let key = SecretKey::generate();
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)?;
-            writeln!(file, "{}", hex::encode(key.to_bytes()))?;
-            Ok(key)
+    if !path.exists() {
+        private_dir(dir)?;
+        let key = SecretKey::generate();
+        if create_secret(&path, &hex::encode(key.to_bytes()))? {
+            eprintln!("plink: made a new key in {}", dir.display());
+            return Ok(key);
         }
-        Err(e) => Err(e).with_context(|| path.display().to_string()),
     }
+    let text = fs::read_to_string(&path).with_context(|| path.display().to_string())?;
+    SecretKey::from_str(text.trim()).map_err(|e| anyhow!("{}: not a key: {e}", path.display()))
 }
 
 /// The same key as Biscuit wants it, for signing a hand-off. Valid while an
@@ -77,6 +118,18 @@ pub fn signing_key(key: &SecretKey) -> Result<PrivateKey> {
 }
 
 pub async fn endpoint(key: SecretKey, reach: &Reach, accept: bool) -> Result<Endpoint> {
+    let pinned = reach
+        .port
+        .filter(|_| reach.bind.is_none() && !reach.relay_only);
+    if let Some(port) = pinned
+        && let Ok(endpoint) = bind(key.clone(), reach, accept, Some(port)).await
+    {
+        return Ok(endpoint);
+    }
+    bind(key, reach, accept, None).await
+}
+
+async fn bind(key: SecretKey, reach: &Reach, accept: bool, port: Option<u16>) -> Result<Endpoint> {
     // rustls marks ring's provider deprecated for having no post-quantum
     // group. Only its ciphers and signatures are used here; the one key
     // exchange offered is noq's hybrid.
@@ -109,6 +162,12 @@ pub async fn endpoint(key: SecretKey, reach: &Reach, accept: bool) -> Result<End
             .clear_ip_transports()
             .bind_addr(addr)
             .map_err(|e| anyhow!("{addr}: {e}"))?;
+    } else if let Some(port) = port {
+        builder = builder
+            .clear_ip_transports()
+            .bind_addr(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
+            .and_then(|b| b.bind_addr(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port))))
+            .map_err(|e| anyhow!("port {port}: {e}"))?;
     }
     let endpoint = builder.bind().await.map_err(|e| anyhow!("binding: {e}"))?;
     if reach.lan {
@@ -231,29 +290,97 @@ impl Allow {
         let id = id.to_string();
         fs::read_to_string(&self.file).is_ok_and(|text| text.lines().any(|l| l.trim() == id))
     }
+
+    /// Whether anyone at all can connect.
+    pub fn is_empty(&self) -> bool {
+        !self.any
+            && self.ids.is_empty()
+            && !fs::read_to_string(&self.file)
+                .is_ok_and(|text| text.lines().any(|l| !l.trim().is_empty()))
+    }
 }
 
-/// Accepts connections until the endpoint closes. Each stream a listed
-/// peer opens is one session with the gate.
-pub async fn serve(endpoint: Endpoint, gate: Arc<Gate>, allow: Allow) {
-    let allow = Arc::new(allow);
-    while let Some(incoming) = endpoint.accept().await {
-        let (gate, allow) = (gate.clone(), allow.clone());
-        tokio::spawn(async move {
-            let Ok(conn) = incoming.await else { return };
-            let peer = conn.remote_id();
-            if !allow.admits(&peer) {
-                conn.close(VarInt::from_u32(1), b"not on the allow-list");
-                return;
-            }
-            while let Ok((send, recv)) = conn.accept_bi().await {
-                let (gate, peer) = (gate.clone(), peer.to_string());
-                tokio::spawn(async move {
-                    if let Err(e) = gate.session(peer, recv, send).await {
-                        eprintln!("plink: a session ended early: {e:#}");
-                    }
-                });
-            }
-        });
+/// Adds an endpoint ID to a worker's `allow` file, which is read at each
+/// connection: a running worker lets the agent in from then on. Says
+/// whether the ID was new.
+pub fn allow(dir: &Path, id: &EndpointId) -> Result<bool> {
+    let path = dir.join("allow");
+    let id = id.to_string();
+    let listed = fs::read_to_string(&path).unwrap_or_default();
+    if listed.lines().any(|l| l.trim() == id) {
+        return Ok(false);
     }
+    let mut file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| path.display().to_string())?;
+    let lead = if listed.is_empty() || listed.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    file.write_all(format!("{lead}{id}\n").as_bytes())?;
+    Ok(true)
+}
+
+/// Accepts connections until the endpoint closes or `stop` completes.
+/// Each stream a listed peer opens is one session with the gate. On the
+/// way out every session is ended and waited for, so that what a session
+/// started (a server, a model, a task's directory) is cleaned up before
+/// the worker exits.
+pub async fn serve(
+    endpoint: Endpoint,
+    gate: Arc<Gate>,
+    allow: Allow,
+    stop: impl Future<Output = ()>,
+) {
+    let allow = Arc::new(allow);
+    // Every task, whether for a connection or for a stream, is kept here.
+    let tasks = Arc::new(Mutex::new(JoinSet::new()));
+    let accept = async {
+        while let Some(incoming) = endpoint.accept().await {
+            let (gate, allow) = (gate.clone(), allow.clone());
+            let streams = tasks.clone();
+            let mut set = tasks.lock().unwrap_or_else(|e| e.into_inner());
+            while set.try_join_next().is_some() {}
+            set.spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                let peer = conn.remote_id();
+                if !allow.admits(&peer) {
+                    eprintln!(
+                        "plink: refused {peer}: not on the allow-list (to let it in: plink allow {peer})"
+                    );
+                    conn.close(VarInt::from_u32(1), b"not on the allow-list");
+                    return;
+                }
+                let peer = peer.to_string();
+                while let Ok((send, recv)) = conn.accept_bi().await {
+                    // The gate caps conversations, in all and for one peer.
+                    let Some(seat) = gate.seat(&peer) else {
+                        eprintln!("plink: refused a conversation with {peer}: too many are open");
+                        conn.close(VarInt::from_u32(2), b"too many conversations are open");
+                        return;
+                    };
+                    let (gate, peer) = (gate.clone(), peer.clone());
+                    streams
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .spawn(async move {
+                            let _seat = seat;
+                            if let Err(e) = gate.session(peer, recv, send).await {
+                                eprintln!("plink: a session ended early: {e:#}");
+                            }
+                        });
+                }
+            });
+        }
+    };
+    tokio::select! {
+        () = accept => {}
+        () = stop => {}
+    }
+    let mut set = std::mem::take(&mut *tasks.lock().unwrap_or_else(|e| e.into_inner()));
+    set.shutdown().await;
 }

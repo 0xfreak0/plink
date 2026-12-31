@@ -42,8 +42,10 @@ where
     R: AsyncBufRead + Unpin,
 {
     buf.clear();
+    // Two more than the limit, so that a line of exactly `max` bytes still
+    // shows its terminator, whether that is one byte or two.
     let read = (&mut *reader)
-        .take(max as u64 + 1)
+        .take(max as u64 + 2)
         .read_until(b'\n', buf)
         .await?;
     if read == 0 {
@@ -53,6 +55,11 @@ where
         buf.pop();
         if buf.last() == Some(&b'\r') {
             buf.pop();
+        }
+        if buf.len() > max {
+            // All of the line was read, so the stream is already past it.
+            *buf = Vec::new();
+            return Err(io::Error::new(io::ErrorKind::InvalidData, TooLong));
         }
     } else if buf.len() > max {
         // Let go of what was read and skip to the end of the line, so
@@ -116,6 +123,33 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_limit_counts_the_line_and_not_its_terminator() {
+        // Exactly at the limit, with either terminator or none; then one over.
+        let text = "0123456789\r\n0123456789\n0123456789x\r\n0123456789x\nafter\r\n0123456789";
+        let mut reader = tokio::io::BufReader::with_capacity(4, text.as_bytes());
+        let mut buf = Vec::new();
+        for _ in 0..2 {
+            assert_eq!(
+                read_line(&mut reader, &mut buf, 10).await.unwrap().unwrap(),
+                "0123456789"
+            );
+        }
+        for _ in 0..2 {
+            assert!(too_long(
+                &read_line(&mut reader, &mut buf, 10).await.unwrap_err()
+            ));
+        }
+        assert_eq!(
+            read_line(&mut reader, &mut buf, 10).await.unwrap().unwrap(),
+            "after"
+        );
+        assert_eq!(
+            read_line(&mut reader, &mut buf, 10).await.unwrap().unwrap(),
+            "0123456789"
         );
     }
 }

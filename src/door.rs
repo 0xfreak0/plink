@@ -58,6 +58,11 @@ use crate::{grant, split_invite, strict};
 pub const PATH: &str = "/mcp";
 /// The ID the door gives a handshake it replays; no caller waits for it.
 const REPLAY: u64 = 0;
+/// What a request is answered with when the assistant itself called it off.
+const CANCELLED: &str = "the request was cancelled";
+/// The longest the body of a sign-in request may take to arrive, whatever
+/// the door's own timeout: those come from strangers.
+const SIGN_IN_BODY: Duration = Duration::from_secs(10);
 const VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
 
 /// A fresh conversation with the worker.
@@ -96,12 +101,13 @@ pub struct Config {
 }
 
 pub struct Door {
-    oauth: Option<OAuth>,
+    oauth: Option<Arc<OAuth>>,
     config: Config,
     dial: Dial,
     asked: Audit,
-    /// One conversation with a worker per label, so that one assistant's
-    /// handshake never lands in another's session.
+    /// One conversation with a worker per bearer key and per signed-in
+    /// client, so that one assistant's handshake never lands in
+    /// another's session. Kept with the worker it is with.
     links: Mutex<HashMap<String, (String, Link)>>,
     backoff: Mutex<Backoff>,
     /// When a wrong credential was last written to the record, and how
@@ -109,18 +115,29 @@ pub struct Door {
     unwritten: Mutex<(Option<Instant>, u64)>,
 }
 
-/// How an assistant showed who it is.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum By {
-    Key,
-    OAuth,
+/// Who is asking, once their key or token has been recognised.
+struct Caller {
+    /// The label the key or pairing was made under.
+    label: String,
+    /// The client a token was given to; `None` for a bearer key.
+    client: Option<String>,
 }
 
-impl By {
-    fn word(self) -> &'static str {
-        match self {
-            Self::Key => "key",
-            Self::OAuth => "oauth",
+impl Caller {
+    fn kind(&self) -> &'static str {
+        match self.client {
+            Some(_) => "oauth",
+            None => "key",
+        }
+    }
+
+    /// What this caller's conversation is kept under. A key and a
+    /// pairing may share a label, and two clients a pairing label; none
+    /// of them shares a conversation.
+    fn link(&self) -> String {
+        match &self.client {
+            Some(client) => format!("oauth:{}:{client}", self.label),
+            None => format!("key:{}", self.label),
         }
     }
 }
@@ -151,7 +168,6 @@ fn read_keys(dir: &Path) -> std::io::Result<Vec<(String, String)>> {
 }
 
 fn write_keys(dir: &Path, keys: &[(String, String)]) -> std::io::Result<()> {
-    fs::create_dir_all(dir)?;
     let tmp = keys_file(dir).with_extension("tmp");
     let mut file = OpenOptions::new()
         .write(true)
@@ -171,8 +187,11 @@ fn write_keys(dir: &Path, keys: &[(String, String)]) -> std::io::Result<()> {
 pub fn new_key(dir: &Path, label: &str) -> Result<String> {
     ensure!(
         oauth::plain_label(label),
-        "a label is letters, digits, - and _"
+        "a label is up to 64 letters, digits, - and _"
     );
+    // Held until the file is written, so that two commands at once do
+    // not each write a list without the other's change.
+    let _lock = oauth::locked(dir)?;
     let mut keys = read_keys(dir)?;
     ensure!(
         keys.iter().all(|(l, _)| l != label),
@@ -189,6 +208,7 @@ pub fn new_key(dir: &Path, label: &str) -> Result<String> {
 
 /// Removes a key. It is refused from the next request on.
 pub fn remove_key(dir: &Path, label: &str) -> Result<()> {
+    let _lock = oauth::locked(dir)?;
     let mut keys = read_keys(dir)?;
     let before = keys.len();
     keys.retain(|(l, _)| l != label);
@@ -248,7 +268,7 @@ pub fn set_grant(dir: &Path, label: &str, text: &str, door: &str) -> Result<()> 
     let text = text.trim();
     check_grant(text, door)?;
     let path = grant_file(dir, label);
-    fs::create_dir_all(dir.join("door-grants"))?;
+    oauth::private_dir(&dir.join("door-grants"))?;
     let tmp = path.with_extension("tmp");
     let mut file = OpenOptions::new()
         .write(true)
@@ -416,6 +436,8 @@ struct Conversation {
     live: Option<Live>,
     waiting: HashMap<u64, Waiting>,
     max_result: usize,
+    /// How long a dial may take before it is given up.
+    timeout: Duration,
     /// An older client's `initialize` and what followed it. A server of
     /// that era will not answer until it has seen them, so they are sent
     /// again when the conversation has to be opened anew.
@@ -444,8 +466,11 @@ impl Conversation {
         if self.live.is_some() {
             return Ok(());
         }
-        let wire = (self.dial)(&self.worker)
+        // Everything else under this label waits behind the dial, so it
+        // is not left to hang.
+        let wire = tokio::time::timeout(self.timeout, (self.dial)(&self.worker))
             .await
+            .map_err(|_| "the worker did not answer in time".to_owned())?
             .map_err(|e| format!("{e:#}"))?;
         let (tx, lines) = mpsc::channel(64);
         let max = self.max_result;
@@ -503,6 +528,27 @@ impl Conversation {
         self.write(&msg).await
     }
 
+    /// Gives up on a request: whoever waits for it is told, and so is
+    /// the worker, under the ID the worker knows it by.
+    async fn stop(&mut self, ours: u64) {
+        let Some(waiting) = self.waiting.remove(&ours) else {
+            return;
+        };
+        let _ = waiting.reply.send(Err(CANCELLED.to_owned()));
+        let params = json!({"requestId": ours});
+        let note = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": params});
+        if let Value::Object(note) = note {
+            let _ = self.write(&note).await;
+        }
+    }
+
+    /// The door's ID for the request the assistant numbered `theirs`.
+    fn ours(&self, theirs: Option<&Value>) -> Option<u64> {
+        let theirs = theirs?;
+        let found = self.waiting.iter().find(|(_, w)| &w.theirs == theirs);
+        found.map(|(ours, _)| *ours)
+    }
+
     async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
         loop {
             let line = async {
@@ -527,6 +573,16 @@ impl Conversation {
                         }
                     }
                     Some(Command::Tell { msg }) => {
+                        if msg.get("method").is_some_and(|m| m == "notifications/cancelled") {
+                            // The assistant names the request by its own
+                            // ID, which means nothing to the worker. One
+                            // that matches nothing in flight is dropped.
+                            let theirs = msg.get("params").and_then(|p| p.get("requestId"));
+                            if let Some(ours) = self.ours(theirs) {
+                                self.stop(ours).await;
+                            }
+                            continue;
+                        }
                         if msg.get("method").is_some_and(|m| m == "notifications/initialized")
                             && self.handshake.len() == 1
                         {
@@ -536,15 +592,7 @@ impl Conversation {
                             self.drop_live("the worker could not be reached");
                         }
                     }
-                    Some(Command::Cancel { ours }) => {
-                        if self.waiting.remove(&ours).is_some() {
-                            let params = json!({"requestId": ours});
-                            let note = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": params});
-                            if let Value::Object(note) = note {
-                                let _ = self.write(&note).await;
-                            }
-                        }
-                    }
+                    Some(Command::Cancel { ours }) => self.stop(ours).await,
                 },
                 line = line => match line {
                     None => self.drop_live("the worker closed the conversation"),
@@ -584,11 +632,19 @@ struct CancelOnDrop {
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        if !self.done {
-            let _ = self
-                .link
-                .commands
-                .try_send(Command::Cancel { ours: self.ours });
+        if self.done {
+            return;
+        }
+        let cancel = Command::Cancel { ours: self.ours };
+        // With the queue full the word still has to get through, or the
+        // worker carries on with work nobody waits for.
+        if let Err(mpsc::error::TrySendError::Full(cancel)) = self.link.commands.try_send(cancel)
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let commands = self.link.commands.clone();
+            runtime.spawn(async move {
+                let _ = commands.send(cancel).await;
+            });
         }
     }
 }
@@ -696,9 +752,9 @@ fn check_headers(headers: &HeaderMap, msg: &Map<String, Value>) -> Result<(), St
 
 impl Door {
     pub fn open(config: Config, dial: Dial) -> Result<Arc<Self>> {
-        fs::create_dir_all(&config.dir)?;
+        oauth::private_dir(&config.dir)?;
         let oauth = match &config.public_url {
-            Some(url) => Some(OAuth::new(&config.dir, url, PATH)?),
+            Some(url) => Some(Arc::new(OAuth::new(&config.dir, url, PATH)?)),
             None => None,
         };
         Ok(Arc::new(Self {
@@ -712,20 +768,36 @@ impl Door {
         }))
     }
 
-    /// Whose credential this is, if it is one of the door's. The keys are
-    /// read each time, so that removing one takes effect at once.
-    fn who(&self, presented: &str) -> Option<(String, By)> {
-        let digest = digest(presented);
+    /// Whose credential this is, if it is one of the door's: what follows
+    /// `Bearer` in the `Authorization` header. The keys are read each
+    /// time, so that removing one takes effect at once.
+    fn who(&self, authorization: &str) -> Option<Caller> {
+        let (scheme, key) = authorization.split_once(' ')?;
+        if !scheme.eq_ignore_ascii_case("Bearer") {
+            return None;
+        }
+        let key = key.trim();
+        let digest = digest(key);
         let keys = read_keys(&self.config.dir).ok()?;
         // Every entry is compared, whichever matches.
         let found = keys.into_iter().fold(None, |found, (label, known)| {
             if same(&known, &digest) {
-                Some((label, By::Key))
+                Some(label)
             } else {
                 found
             }
         });
-        found.or_else(|| Some((self.oauth.as_ref()?.who(presented)?, By::OAuth)))
+        if let Some(label) = found {
+            return Some(Caller {
+                label,
+                client: None,
+            });
+        }
+        let (label, client) = self.oauth.as_ref()?.who(key)?;
+        Some(Caller {
+            label,
+            client: Some(client),
+        })
     }
 
     /// The worker `label` reaches and the grant it acts under there: its
@@ -801,7 +873,7 @@ impl Door {
     }
 
     /// The sign-in endpoints, when the door has them.
-    async fn sign_in(&self, oauth: &OAuth, request: Request<Incoming>) -> Reply {
+    async fn sign_in(&self, oauth: &Arc<OAuth>, request: Request<Incoming>) -> Reply {
         let path = request.uri().path().to_owned();
         // Where a pairing code, a client secret or a token is presented.
         let guessable =
@@ -825,19 +897,33 @@ impl Door {
         let method = request.method().as_str().to_owned();
         let query = request.uri().query().map(str::to_owned);
         let authorization = header_text(request.headers(), "authorization").map(str::to_owned);
-        let Ok(body) = Limited::new(request.into_body(), 64 * 1024).collect().await else {
-            return reply(StatusCode::PAYLOAD_TOO_LARGE, None);
+        // A stranger may not hold a connection open by sending a body a
+        // byte at a time.
+        let wait = self.config.timeout.min(SIGN_IN_BODY);
+        let body = Limited::new(request.into_body(), 64 * 1024).collect();
+        let body = match tokio::time::timeout(wait, body).await {
+            Ok(Ok(body)) => body.to_bytes(),
+            Ok(Err(_)) => return reply(StatusCode::PAYLOAD_TOO_LARGE, None),
+            Err(_) => return reply(StatusCode::REQUEST_TIMEOUT, None),
         };
-        let body = body.to_bytes();
-        let ask = oauth::Ask {
-            method: &method,
-            path: &path,
-            query: query.as_deref(),
-            authorization: authorization.as_deref(),
-            body: &body,
-        };
-        let Some(answer) = oauth.handle(&ask) else {
-            return reply(StatusCode::METHOD_NOT_ALLOWED, None);
+        let known = OAuth::knows(&path);
+        // Answering locks and rewrites the store on disk, which is not
+        // work for a thread that other requests are waiting on.
+        let (oauth, asked) = (oauth.clone(), path.clone());
+        let answer = tokio::task::spawn_blocking(move || {
+            oauth.handle(&oauth::Ask {
+                method: &method,
+                path: &asked,
+                query: query.as_deref(),
+                authorization: authorization.as_deref(),
+                body: &body,
+            })
+        });
+        let answer = match answer.await {
+            Ok(Some(answer)) => answer,
+            Ok(None) if known => return reply(StatusCode::METHOD_NOT_ALLOWED, None),
+            Ok(None) => return reply(StatusCode::NOT_FOUND, None),
+            Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, None),
         };
         if guessable {
             // The page shown again is a pairing code that was not right.
@@ -862,7 +948,10 @@ impl Door {
             (header::CACHE_CONTROL, "no-store"),
             // The page is not to be drawn inside someone else's.
             (header::X_FRAME_OPTIONS, "DENY"),
-            (header::REFERRER_POLICY, "no-referrer"),
+            // Nothing of the page's address goes to where the browser is
+            // sent next. Not `no-referrer`: under it a browser posts the
+            // form with `Origin: null`, which the door refuses.
+            (header::REFERRER_POLICY, "same-origin"),
             (
                 header::CONTENT_SECURITY_POLICY,
                 "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
@@ -883,11 +972,12 @@ impl Door {
         response
     }
 
-    /// `label`'s conversation with `worker`. A label that has been given
-    /// another worker starts over there.
-    fn link(&self, label: &str, worker: &str) -> Link {
+    /// This caller's conversation with `worker`. A caller whose label has
+    /// been given another worker starts over there.
+    fn link(&self, who: &Caller, worker: &str) -> Link {
         let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((with, link)) = links.get(label)
+        let key = who.link();
+        if let Some((with, link)) = links.get(&key)
             && with == worker
         {
             return link.clone();
@@ -899,6 +989,7 @@ impl Door {
             live: None,
             waiting: HashMap::new(),
             max_result: self.config.max_result,
+            timeout: self.config.timeout,
             handshake: Vec::new(),
         };
         tokio::spawn(conversation.run(inbox));
@@ -907,7 +998,7 @@ impl Door {
             commands,
             next: Arc::new(AtomicU64::new(REPLAY + 1)),
         };
-        links.insert(label.to_owned(), (worker.to_owned(), link.clone()));
+        links.insert(key, (worker.to_owned(), link.clone()));
         link
     }
 
@@ -957,8 +1048,7 @@ impl Door {
         if let Some(wait) = self.waits(from) {
             return too_many(wait);
         }
-        let presented = presented.strip_prefix("Bearer ").unwrap_or_default().trim();
-        let Some((who, by)) = self.who(presented) else {
+        let Some(who) = self.who(presented) else {
             self.failed(from, "wrong key or token");
             return unauthorized();
         };
@@ -972,17 +1062,23 @@ impl Door {
                 .insert(header::ALLOW, HeaderValue::from_static("POST"));
             return response;
         }
-        let body = match Limited::new(request.into_body(), MAX_REQUEST)
-            .collect()
-            .await
-        {
-            Ok(body) => body.to_bytes(),
-            Err(_) => {
+        let body = Limited::new(request.into_body(), MAX_REQUEST).collect();
+        let body = match tokio::time::timeout(self.config.timeout, body).await {
+            Ok(Ok(body)) => body.to_bytes(),
+            Ok(Err(_)) => {
                 return refuse(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     Value::Null,
                     -32600,
                     "the request is too large",
+                );
+            }
+            Err(_) => {
+                return refuse(
+                    StatusCode::REQUEST_TIMEOUT,
+                    Value::Null,
+                    -32600,
+                    "the request took too long to arrive",
                 );
             }
         };
@@ -1015,11 +1111,11 @@ impl Door {
             );
         }
 
-        let (worker, grant) = match self.authority(&who) {
+        let (worker, grant) = match self.authority(&who.label) {
             Ok(authority) => authority,
             Err(why) => {
                 let mut entry = Map::new();
-                entry.insert("key".into(), who.into());
+                entry.insert("key".into(), who.label.as_str().into());
                 entry.insert("refused".into(), why.into());
                 let _ = self.asked.record(entry);
                 return refuse(StatusCode::FORBIDDEN, id.unwrap_or_default(), -32000, why);
@@ -1037,7 +1133,13 @@ impl Door {
         };
         // The record says who asked, how they got in and under which
         // grant, by the identifier the worker's record has for it.
-        let mut tags = vec![("key", Value::from(who)), ("by", by.word().into())];
+        let mut tags = vec![
+            ("key", Value::from(who.label.as_str())),
+            ("by", who.kind().into()),
+        ];
+        if let Some(client) = &who.client {
+            tags.push(("client", client.as_str().into()));
+        }
         if msg.get("method").is_some_and(|m| m == "tools/call") {
             tags.push(("grant", grant_id(&grant).into()));
         }
@@ -1056,23 +1158,32 @@ impl Door {
             ours,
             done: false,
         };
-        if link
-            .commands
-            .send(Command::Ask {
-                ours,
-                msg,
-                reply: tx,
-            })
-            .await
-            .is_err()
-        {
-            cancel.done = true;
-            return refuse(StatusCode::BAD_GATEWAY, id, -32000, "the door has stopped");
-        }
-        let answer = tokio::time::timeout(self.config.timeout, answer).await;
+        // The time allowed covers the wait to be taken up as well: other
+        // requests under the same label may be ahead of this one.
+        let ask = Command::Ask {
+            ours,
+            msg,
+            reply: tx,
+        };
+        let asking = async {
+            match link.commands.send(ask).await {
+                Ok(()) => Some(answer.await),
+                Err(_) => None,
+            }
+        };
+        let Ok(answer) = tokio::time::timeout(self.config.timeout, asking).await else {
+            // Dropping `cancel` tells the worker to stop.
+            return refuse(
+                StatusCode::GATEWAY_TIMEOUT,
+                id,
+                -32000,
+                "the worker took too long",
+            );
+        };
+        cancel.done = true;
         match answer {
-            Ok(Ok(Ok(msg))) => {
-                cancel.done = true;
+            None => refuse(StatusCode::BAD_GATEWAY, id, -32000, "the door has stopped"),
+            Some(Ok(Ok(msg))) => {
                 let status = match msg.get("error").map(|e| &e["code"]) {
                     // MCP's way of saying a method is not there.
                     Some(code) if *code == -32601 => StatusCode::NOT_FOUND,
@@ -1081,30 +1192,19 @@ impl Door {
                 };
                 reply(status, Some(Value::Object(msg)))
             }
-            Ok(Ok(Err(why))) => {
-                cancel.done = true;
-                refuse(
-                    StatusCode::BAD_GATEWAY,
-                    id,
-                    -32000,
-                    &format!("the worker could not be reached: {why}"),
-                )
-            }
-            Ok(Err(_)) => {
-                cancel.done = true;
-                refuse(
-                    StatusCode::BAD_GATEWAY,
-                    id,
-                    -32000,
-                    "the worker could not be reached",
-                )
-            }
-            // Dropping `cancel` tells the worker to stop.
-            Err(_) => refuse(
-                StatusCode::GATEWAY_TIMEOUT,
+            // The assistant called it off itself, in a notification.
+            Some(Ok(Err(why))) if why == CANCELLED => refuse(StatusCode::OK, id, -32800, CANCELLED),
+            Some(Ok(Err(why))) => refuse(
+                StatusCode::BAD_GATEWAY,
                 id,
                 -32000,
-                "the worker took too long",
+                &format!("the worker could not be reached: {why}"),
+            ),
+            Some(Err(_)) => refuse(
+                StatusCode::BAD_GATEWAY,
+                id,
+                -32000,
+                "the worker could not be reached",
             ),
         }
     }
