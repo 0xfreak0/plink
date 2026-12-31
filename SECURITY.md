@@ -31,6 +31,6 @@ maintained release branches.
 
 ## Known limits
 
-The README's [Limitations](README.md#limitations) section lists what plink
+[docs/limits.md](docs/limits.md) lists what plink
 does not protect against. A report that restates one of those is not a
 vulnerability, unless the behaviour is worse than described.

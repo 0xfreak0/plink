@@ -6,6 +6,11 @@ minor version may change commands, flags and stored formats.
 
 ## [Unreleased]
 
+### Changed
+
+- The README is shortened. Its reference sections moved to
+  `docs/guide.md`, `docs/door.md` and `docs/limits.md`.
+
 ## [0.1.1] - 2026-12-31
 
 No change to the program since 0.1.0.
