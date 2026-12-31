@@ -207,10 +207,16 @@ plink serve ... --brain 'my-agent --mcp "plink attach $PLINK_MCP_SOCKET"' -- ...
 
 `--brain` adds a `task` tool. A caller whose grant covers `task` can send
 a prompt. The command receives the prompt on standard input and answers on
-standard output. `PLINK_MCP_SOCKET` names a socket that speaks MCP. Every
-call the model makes through that socket is checked against the caller's
+standard output. `PLINK_MCP_SOCKET` names the task's line back to the
+worker, and `plink attach "$PLINK_MCP_SOCKET"` is a stdio MCP server over
+it. Every call the model makes through it is checked against the caller's
 grant and charged to the caller's budget. The worker's own permissions are
 not used.
+
+On Linux the line is a directory of named pipes, not a socket, and only
+`plink attach` can use it. The variable keeps its name so that existing
+`--brain` commands work unchanged. A task can have 16 conversations open
+at once; `plink attach` waits ten seconds for one to end, then fails.
 
 ### Sandbox
 
@@ -225,6 +231,12 @@ it:
   certificates, resolver settings) and write access to its own directory.
   Everything else is blocked, including your home directory, the worker's
   key and record, and the files the worker's own tools serve.
+- **Unix sockets (Linux):** only those in its own directory and in
+  `--brain-write` paths. The session bus, an ssh-agent and Docker's
+  socket are out of reach. On a kernel older than Linux 7.1, which cannot
+  tell one socket's path from another's, the command can create no Unix
+  socket at all, except a connected stream pair (`socketpair`). `plink
+  serve` says so at start.
 
 Flags that widen the sandbox:
 
@@ -526,7 +538,9 @@ Not verified:
 - A model as a worker's brain, and any agent program inside the sandbox.
 - The mailbox on a server.
 - A stock MCP client on `plink connect`.
-- The sandbox on kernels other than Linux 7.3; any proxy other than Caddy.
+- The sandbox on kernels other than Linux 7.3. What a kernel older than
+  7.1 gets was tested on 7.3 by leaving out the newer Landlock rules.
+- Any proxy other than Caddy.
 
 Door:
 
@@ -594,12 +608,6 @@ Grants and gate:
   - the network: the process can connect anywhere, so a model following
     injected instructions can send out anything it can read (its API key,
     the caller's attachments, anything named with `--brain-read`);
-  - Unix sockets, on kernels older than Linux 7.1: the model can connect
-    to any socket your file permissions allow, such as the session bus,
-    an ssh-agent or Docker's socket, and through some of those run
-    commands outside the sandbox. Before Linux 6.12 it can also use
-    abstract sockets. `plink serve` prints a warning at start when this
-    applies;
   - memory, processor time, the number of processes, or how much it
     writes to its own directory. Only the task's time limit applies;
   - signals to other processes of the same user, before Linux 6.12.
@@ -609,6 +617,12 @@ Grants and gate:
 - If the worker is killed with SIGKILL, the model's own process is killed
   with it, but processes the model started may keep running and the
   task's directory in `/tmp` stays. Ctrl-C and SIGTERM clean up.
+- On a kernel older than Linux 7.1, an agent program that needs a Unix
+  socket of its own, for example to talk to a helper it starts, fails
+  inside the sandbox. Name lookups through a local daemon's socket
+  (`systemd-resolved`, `nscd`) are refused as well. On the one system
+  this was tried on, lookups then went on to DNS and succeeded; a system
+  whose `nsswitch.conf` stops at the daemon will fail to resolve names.
 - An agent program run as the model may need extra paths named before
   it can start.
 - The model's standard error goes to the worker's log, a bounded amount

@@ -15,6 +15,11 @@
 //!   open nothing else; and a seccomp filter refusing the calls that
 //!   change a file's mode, owner, times or attributes by name, which
 //!   Landlock does not cover;
+//! - no Unix socket but one in a directory it may write. Landlock sees
+//!   to that from its ninth version (Linux 7.1). On an older kernel
+//!   nothing can tell one socket's address from another's, so the model
+//!   is refused every Unix socket that could be given an address: see
+//!   `Filters`. Its way back to the gate needs none: see `line`;
 //! - a session and a process group of its own, with no terminal, killed
 //!   when the task ends. On Linux the model is also killed if the worker
 //!   dies first.
@@ -22,9 +27,9 @@
 //! What this does not do: limit the network (the model's process must
 //! reach its provider, and can send anywhere what it can read), or limit
 //! memory, processor time, processes or what it writes to its own
-//! directory. On a kernel older than Landlock's ninth version it does not
-//! keep the model from Unix sockets either: see `unconfined`. The
-//! approach is QUOKKA's `brain.rs`.
+//! directory. On a kernel older than Landlock's sixth version it does not
+//! keep the model from signalling the user's other processes either: see
+//! `unconfined`. The approach is QUOKKA's `brain.rs`.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -74,7 +79,14 @@ pub struct Sandbox {
     pub write: Vec<PathBuf>,
     /// No limit on which files it can open.
     pub unsandboxed: bool,
+    /// Use no later a version of Landlock than this, as a kernel that
+    /// has no later one would. For testing what such a kernel gets.
+    pub landlock_at_most: Option<i64>,
 }
+
+/// The first version of Landlock that holds a model to the Unix sockets
+/// in directories it may write.
+const SOCKETS_BY_PATH: i64 = 9;
 
 impl Sandbox {
     /// Finds mistakes before a task arrives: a named path that is not
@@ -82,7 +94,7 @@ impl Sandbox {
     /// made absolute, since the model runs somewhere else.
     ///
     /// Says once, on standard error, what this kernel is too old to keep
-    /// a model from.
+    /// a model from, and what a model is kept from on its account.
     pub fn checked(mut self) -> Result<Self> {
         for path in self.read.iter_mut().chain(self.write.iter_mut()) {
             *path = path
@@ -114,8 +126,22 @@ impl Sandbox {
                     gaps.join("; ")
                 );
             }
+            if abi < SOCKETS_BY_PATH {
+                eprintln!(
+                    "plink: on this kernel (Landlock ABI {abi}) the worker's model can make no \
+                     Unix socket except with socketpair, not even in its own directory \
+                     (Linux 7.1 lets it)"
+                );
+            }
         });
         Ok(self)
+    }
+
+    /// The version of Landlock the model is confined with.
+    fn landlock(&self) -> i64 {
+        let kernel = landlock_abi();
+        self.landlock_at_most
+            .map_or(kernel, |most| kernel.min(most))
     }
 
     /// The command, with the environment it is allowed and nothing more.
@@ -145,21 +171,31 @@ impl Sandbox {
         command
     }
 
-    /// Starts `command`, able to write under `scratch`. Call from inside
-    /// a tokio runtime.
+    /// Starts `command`, able to do as it likes under `home`, and to open
+    /// the files in `line`, its way back to the gate, and no more than
+    /// open them. Call from inside a tokio runtime.
     ///
     /// The model leads a session of its own: it has no terminal, and its
     /// process group is the one `Running` stops.
-    pub fn spawn(&self, mut command: Command, scratch: &Path) -> io::Result<Running> {
+    pub fn spawn(
+        &self,
+        mut command: Command,
+        home: &Path,
+        line: Option<&Path>,
+    ) -> io::Result<Running> {
         let filters = if self.unsandboxed {
             None
         } else {
-            Some(Filters::new().map_err(io::Error::other)?)
+            Some(Filters::new(self.landlock()).map_err(io::Error::other)?)
         };
         // SAFETY: between fork and exec `lead` makes system calls and
         // nothing else: it takes no lock and allocates nothing.
         unsafe { command.pre_exec(move || lead(filters.as_ref())) };
-        let (sandbox, scratch) = (self.clone(), scratch.to_owned());
+        let sandbox = self.clone();
+        let scratch = Own {
+            home: home.to_owned(),
+            line: line.map(Path::to_owned),
+        };
         let runtime = tokio::runtime::Handle::current();
         let (started, start) = std::sync::mpsc::channel();
         let (keeper, kept) = std::sync::mpsc::channel::<()>();
@@ -297,47 +333,58 @@ pub fn landlock_abi() -> i64 {
 
 /// What a confined model can still reach on a kernel whose Landlock is
 /// version `abi`, beyond what the module says of every kernel. Empty from
-/// version 9.
+/// version 6.
 pub fn unconfined(abi: i64) -> Vec<&'static str> {
     let mut gaps = Vec::new();
-    if abi < 9 {
-        gaps.push(
-            "Unix sockets named by a path that your file permissions let it use, such as \
-             your session bus, an ssh-agent or Docker's socket (needs Linux 7.1)",
-        );
-    }
     if abi < 6 {
-        gaps.push(
-            "abstract Unix sockets, and sending signals to your other processes \
-             (needs Linux 6.12)",
-        );
+        gaps.push("sending signals to your other processes (needs Linux 6.12)");
     }
     gaps
 }
 
+/// What one model has to itself.
+struct Own {
+    /// Its working directory, where it may do anything.
+    home: PathBuf,
+    /// The files of its way back to the gate, which it may open.
+    line: Option<PathBuf>,
+}
+
 #[cfg(target_os = "linux")]
 fn tried(sandbox: &Sandbox) -> Result<(), String> {
-    confine(sandbox, Path::new("/dev/null"))?;
-    Filters::new()?.apply().map_err(|e| format!("seccomp: {e}"))
+    let nothing = Own {
+        home: "/dev/null".into(),
+        line: None,
+    };
+    confine(sandbox, &nothing)?;
+    Filters::new(sandbox.landlock())?
+        .apply()
+        .map_err(|e| format!("seccomp: {e}"))
 }
 
 #[cfg(not(target_os = "linux"))]
 fn tried(sandbox: &Sandbox) -> Result<(), String> {
-    confine(sandbox, Path::new("/dev/null"))
+    let nothing = Own {
+        home: "/dev/null".into(),
+        line: None,
+    };
+    confine(sandbox, &nothing)
 }
 
 /// Confines the calling thread, for good.
 #[cfg(target_os = "linux")]
-fn confine(sandbox: &Sandbox, scratch: &Path) -> Result<(), String> {
+fn confine(sandbox: &Sandbox, own: &Own) -> Result<(), String> {
     use landlock::{
         ABI, Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, RulesetCreatedAttr,
         Scope, path_beneath_rules,
     };
     // ABI 3 is the first that covers emptying a file as well as reading
     // and writing it. Without that much there is no point in claiming
-    // anything. Later additions are used where the kernel has them, and
-    // `unconfined` says what is missing where it does not.
-    let newest = ABI::V9;
+    // anything. Later additions are used where the kernel has them:
+    // `unconfined` says what is missing where it does not, and `Filters`
+    // makes up for what can be made up for. Version 9 is the newest this
+    // was written for.
+    let newest = ABI::from(sandbox.landlock().clamp(0, 9) as i32);
     let all = AccessFs::from_all(newest);
     let look = AccessFs::from_read(newest);
     let system = SYSTEM
@@ -350,17 +397,28 @@ fn confine(sandbox: &Sandbox, scratch: &Path) -> Result<(), String> {
         .write
         .iter()
         .map(PathBuf::as_path)
-        .chain([scratch, Path::new("/dev/null")]);
+        .chain([own.home.as_path(), Path::new("/dev/null")]);
+    let scope = Scope::from_all(newest);
     let confined = || {
-        Ruleset::default()
+        let mut ruleset = Ruleset::default()
             .set_compatibility(CompatLevel::HardRequirement)
             .handle_access(AccessFs::from_all(ABI::V3))?
             .set_compatibility(CompatLevel::BestEffort)
-            .handle_access(all)?
-            .scope(Scope::from_all(newest))?
+            .handle_access(all)?;
+        // A kernel with nothing to scope is not asked to scope nothing.
+        if !scope.is_empty() {
+            ruleset = ruleset.scope(scope)?;
+        }
+        ruleset
             .create()?
             .add_rules(path_beneath_rules(readable, look))?
             .add_rules(path_beneath_rules(writable, all))?
+            // The pipes of its line: to be opened, and not to be removed,
+            // renamed or added to.
+            .add_rules(path_beneath_rules(
+                &own.line,
+                AccessFs::ReadFile | AccessFs::WriteFile,
+            ))?
             .restrict_self()
     };
     match confined() {
@@ -370,7 +428,7 @@ fn confine(sandbox: &Sandbox, scratch: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn confine(_: &Sandbox, _: &Path) -> Result<(), String> {
+fn confine(_: &Sandbox, _: &Own) -> Result<(), String> {
     Err("only done on Linux".to_owned())
 }
 
@@ -388,13 +446,29 @@ fn confine(_: &Sandbox, _: &Path) -> Result<(), String> {
 /// A process that asks for a session or a process group of its own is
 /// told it has one and is left where it is. Otherwise it would be out of
 /// reach when the task ends.
+///
+/// Where Landlock is older than its ninth version, a socket's address is
+/// nobody's to check: the kernel takes it from the model's memory, which
+/// a filter cannot read, and a path to a socket is not a file being
+/// opened. A model could then talk to the session bus, an ssh-agent or
+/// Docker's socket, and through some of those run what it likes outside
+/// any confinement. So there the model is refused every Unix socket that
+/// can be given an address, by path or by an abstract name: `socket`
+/// for the family, and `socketpair` for datagrams, which can be sent to
+/// an address though they come connected. A stream `socketpair` is
+/// joined to its other end and to nothing else, and is what programs
+/// start their children with, so that is left.
 #[cfg(target_os = "linux")]
 struct Filters(Vec<seccompiler::BpfProgram>);
 
 #[cfg(target_os = "linux")]
 impl Filters {
-    fn new() -> Result<Self, String> {
-        use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
+    /// The filters for a model confined by this version of Landlock.
+    fn new(landlock: i64) -> Result<Self, String> {
+        use seccompiler::{
+            BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition,
+            SeccompFilter, SeccompRule, TargetArch,
+        };
         let mut refused: Vec<i64> = vec![
             libc::SYS_fchmodat,
             452, // fchmodat2
@@ -421,20 +495,42 @@ impl Filters {
             libc::SYS_futimesat,
         ]);
         let stay = [libc::SYS_setsid, libc::SYS_setpgid];
-        let filter = |calls: &[i64],
+        type Rules = std::collections::BTreeMap<i64, Vec<SeccompRule>>;
+        let filter = |rules: Rules,
                       action: SeccompAction|
          -> Result<BpfProgram, Box<dyn std::error::Error>> {
             let arch = TargetArch::try_from(std::env::consts::ARCH)?;
-            let rules = calls.iter().map(|&call| (call, vec![])).collect();
             Ok(SeccompFilter::new(rules, SeccompAction::Allow, action, arch)?.try_into()?)
         };
-        let build =
-            |calls: &[i64], action| filter(calls, action).map_err(|e| format!("seccomp: {e}"));
+        let build = |calls: &[i64], action| {
+            let whatever_the_arguments = calls.iter().map(|&call| (call, vec![])).collect();
+            filter(whatever_the_arguments, action).map_err(|e| format!("seccomp: {e}"))
+        };
         let mut programs = vec![
             build(&refused, SeccompAction::Errno(libc::EPERM as u32))?,
             // Errno 0: the call is not made and reports success.
             build(&stay, SeccompAction::Errno(0))?,
         ];
+        if landlock < SOCKETS_BY_PATH {
+            let addressed = || -> Result<BpfProgram, Box<dyn std::error::Error>> {
+                let is = |argument, how, value: libc::c_int| {
+                    SeccompCondition::new(argument, SeccompCmpArgLen::Dword, how, value as u64)
+                };
+                let unix = || is(0, SeccompCmpOp::Eq, libc::AF_UNIX);
+                // The kind is in the low bits; flags share the argument.
+                let datagram = is(1, SeccompCmpOp::MaskedEq(0xf), libc::SOCK_DGRAM)?;
+                let rules = Rules::from([
+                    (libc::SYS_socket, vec![SeccompRule::new(vec![unix()?])?]),
+                    (
+                        libc::SYS_socketpair,
+                        vec![SeccompRule::new(vec![unix()?, datagram])?],
+                    ),
+                ]);
+                // What Landlock answers where it is the one refusing.
+                filter(rules, SeccompAction::Errno(libc::EACCES as u32))
+            };
+            programs.push(addressed().map_err(|e| format!("seccomp: {e}"))?);
+        }
         // The filters above know a call by its number. On x86-64 the
         // same calls have a second set of numbers, the x32 ones, which a
         // 64-bit program may use where the kernel was built with them.
@@ -471,7 +567,7 @@ struct Filters;
 
 #[cfg(not(target_os = "linux"))]
 impl Filters {
-    fn new() -> Result<Self, String> {
+    fn new(_: i64) -> Result<Self, String> {
         Err("only done on Linux".to_owned())
     }
 
@@ -490,7 +586,7 @@ mod tests {
         let args = ["-c".to_owned(), script.to_owned()];
         let mut command = sandbox.command("sh", &args, &home);
         command.stdout(Stdio::piped());
-        let mut running = sandbox.spawn(command, &home).unwrap();
+        let mut running = sandbox.spawn(command, &home, None).unwrap();
         let out = running.child.wait_with_output_ref().await;
         String::from_utf8_lossy(&out).into_owned()
     }
@@ -591,6 +687,7 @@ mod tests {
                 read: vec![look.clone()],
                 write: vec![change.clone()],
                 unsandboxed,
+                landlock_at_most: None,
             }
             .checked()
             .unwrap();
@@ -622,7 +719,7 @@ mod tests {
             "(sleep 300 & echo $! > pid; wait) & sleep 300".to_owned(),
         ];
         let command = sandbox.command("sh", &args, &home);
-        let running = sandbox.spawn(command, &home).unwrap();
+        let running = sandbox.spawn(command, &home, None).unwrap();
         let pid = loop {
             match std::fs::read_to_string(home.join("pid")) {
                 Ok(text) if text.ends_with('\n') => break text.trim().to_owned(),
@@ -666,7 +763,7 @@ mod tests {
             "setsid sh -c 'echo $$ > pid; exec sleep 300' & sleep 300".to_owned(),
         ];
         let command = sandbox.command("sh", &args, &home);
-        let running = sandbox.spawn(command, &home).unwrap();
+        let running = sandbox.spawn(command, &home, None).unwrap();
         let pid = loop {
             match std::fs::read_to_string(home.join("pid")) {
                 Ok(text) if text.ends_with('\n') => break text.trim().to_owned(),
@@ -711,7 +808,7 @@ mod tests {
             "sleep 300 & echo $! > pid; exit 3".to_owned(),
         ];
         let command = sandbox.command("sh", &args, &home);
-        let mut running = sandbox.spawn(command, &home).unwrap();
+        let mut running = sandbox.spawn(command, &home, None).unwrap();
         let status = running.finished().await.unwrap();
         assert_eq!(status.code(), Some(3));
         let pid = std::fs::read_to_string(home.join("pid")).unwrap();
@@ -719,11 +816,98 @@ mod tests {
     }
 
     #[test]
-    fn an_old_kernel_is_said_to_leave_unix_sockets_open() {
-        assert!(unconfined(3).iter().any(|gap| gap.contains("Unix sockets")));
-        assert_eq!(unconfined(3).len(), 2);
-        assert_eq!(unconfined(6).len(), 1);
+    fn an_old_kernel_is_said_to_leave_signals_open() {
+        assert!(unconfined(3).iter().any(|gap| gap.contains("signals")));
+        assert_eq!(unconfined(5).len(), 1);
+        assert!(unconfined(6).is_empty());
         assert!(unconfined(9).is_empty());
         assert!(landlock_abi() >= 3, "checked() passed, so there is one");
+    }
+
+    /// Each line is a use of a Unix socket, and prints its word if the
+    /// kernel let it happen. Given: a socket's path, an abstract name,
+    /// and the path of a socket that takes datagrams.
+    const SOCKETS: &str = r#"
+import socket, sys
+
+def tried(word, use):
+    try:
+        use()
+        print(word)
+    except OSError:
+        pass
+
+def reach(address):
+    socket.socket(socket.AF_UNIX).connect(address)
+
+def send(address):
+    # Joined to its other end, and able to send elsewhere all the same.
+    one, _ = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    one.sendto(b"x", address)
+
+tried("PATH", lambda: reach(sys.argv[1]))
+tried("ABSTRACT", lambda: reach("\0" + sys.argv[2]))
+tried("DATAGRAM", lambda: send(sys.argv[3]))
+tried("OWN", lambda: socket.socket(socket.AF_UNIX).bind("own.sock"))
+tried("PAIR", lambda: socket.socketpair())
+"#;
+
+    /// The session bus, an ssh-agent and Docker's socket are Unix
+    /// sockets that the user's file permissions let the model use.
+    #[tokio::test]
+    async fn a_model_reaches_no_unix_socket_outside_its_own_directory_on_any_kernel() {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener};
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("agent.sock");
+        let _by_path = UnixListener::bind(&path).unwrap();
+        let name = format!("plink-test-{}", std::process::id());
+        let abstract_name = SocketAddr::from_abstract_name(&name).unwrap();
+        let _by_name = UnixListener::bind_addr(&abstract_name).unwrap();
+        let datagrams = dir.path().join("log.sock");
+        let _datagrams = UnixDatagram::bind(&datagrams).unwrap();
+
+        let told = async |sandbox: Sandbox| {
+            let home = tempfile::TempDir::new().unwrap();
+            let home = home.path().canonicalize().unwrap();
+            let args = [
+                "-c".to_owned(),
+                SOCKETS.to_owned(),
+                path.display().to_string(),
+                name.clone(),
+                datagrams.display().to_string(),
+            ];
+            let mut command = sandbox.command("python3", &args, &home);
+            command.stdout(Stdio::piped());
+            let mut running = sandbox.spawn(command, &home, None).unwrap();
+            let out = running.child.wait_with_output_ref().await;
+            String::from_utf8_lossy(&out).into_owned()
+        };
+
+        // The control: nothing in the way, and every one of them works.
+        let free = Sandbox {
+            unsandboxed: true,
+            ..Sandbox::default()
+        };
+        assert_eq!(told(free).await, "PATH\nABSTRACT\nDATAGRAM\nOWN\nPAIR\n");
+
+        // This kernel's own Landlock. From its ninth version a model has
+        // the sockets in its own directory; before, none it can address.
+        let own = if landlock_abi() >= SOCKETS_BY_PATH {
+            "OWN\nPAIR\n"
+        } else {
+            "PAIR\n"
+        };
+        assert_eq!(told(Sandbox::default().checked().unwrap()).await, own);
+
+        // As on Linux 6.12 to 7.0, where Landlock knows abstract names
+        // and not paths, and as before 6.12, where it knows neither.
+        for kernel in [8, 5, 3] {
+            let old = Sandbox {
+                landlock_at_most: Some(kernel),
+                ..Sandbox::default()
+            };
+            assert_eq!(told(old.checked().unwrap()).await, "PAIR\n", "{kernel}");
+        }
     }
 }

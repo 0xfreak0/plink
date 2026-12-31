@@ -11,6 +11,7 @@ pub mod gate;
 pub mod grant;
 pub mod ledger;
 pub mod letter;
+pub mod line;
 pub mod lines;
 pub mod mailbox;
 pub mod net;
