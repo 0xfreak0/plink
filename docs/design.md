@@ -512,13 +512,19 @@ Encrypt certificates under systemd, a worker on a second server, a
 worker behind a home router reached through the relay, Claude's custom
 connector with a bearer key, and revocation at the worker.
 
-Verified with other clients over loopback: the door with the MCP
-Inspector command line (2.20.0), its OAuth with the MCP TypeScript
-SDK's client (1.32.3), mDNS, and n0's relays and address lookup.
+Verified with other clients over loopback: the door and `plink connect`
+with the MCP Inspector command line (2.20.0), the door's OAuth with the
+MCP TypeScript SDK's client (1.32.3), mDNS, and n0's relays and address
+lookup.
 
-Not verified: Gemini, Muse, OAuth with a hosted assistant, a model as
-the worker's brain, an agent program inside the sandbox, a stock MCP
-client driving `plink connect`, the mailbox on a server.
+Verified in part: Gemini's custom app, up to the door's approval page.
+Google's servers read the door's metadata and registered a client, and
+the page opened in a browser. No pairing code was entered.
+
+Not verified: a sign-in by OAuth completed by a hosted assistant, Muse
+by any method, a model as the worker's brain, an agent program inside
+the sandbox, an agent program such as Claude Code driving `plink
+connect`, the mailbox on a server.
 
 Tests, by scenario:
 

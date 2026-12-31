@@ -1,11 +1,20 @@
 # plink
 
-plink lets an agent on one machine call MCP tools held by an agent on
-another machine, under a signed grant that limits which tools, which
-arguments, how many calls and for how long. Between two machines that
-run plink it needs no API key and no hosted service. A hosted assistant,
-which cannot run plink, comes in through a door: an HTTPS endpoint on a
-server you run, with a bearer key or OAuth.
+<img src="docs/img/plink.svg" alt="plink mascot: a water drop holding a key" width="140" align="right">
+
+plink lets an AI agent on one machine use tools on another machine,
+within limits you sign.
+
+- **The tools** are any [MCP](https://modelcontextprotocol.io) server.
+- **The limits** are a grant: which tools, which argument values, how
+  many calls, and until when. The machine that has the tools checks every
+  call against the grant.
+- **The connection** is made by public key and encrypted between the two
+  machines. By default no account, API key or hosted service is involved.
+
+A hosted assistant such as Claude cannot run plink. It connects to a
+door: an HTTPS address on a server you run, where it presents a bearer
+key or signs in with OAuth, and acts under a grant of its own.
 
 Terms used below:
 
@@ -14,12 +23,14 @@ Terms used below:
 - **Owner**: the key a worker trusts to sign grants.
 - **Holder**: the agent a grant is issued to. Only its key can use it.
 
-It is built on three existing protocols:
+It is built on existing protocols:
 
 - [iroh](https://github.com/n0-computer/iroh): connections addressed by
   public key, through NAT.
 - [MCP](https://modelcontextprotocol.io): the tool calls.
 - [Biscuit](https://www.biscuitsec.org): the grants.
+- HPKE (RFC 9180): the sealed letters of the mailbox.
+- OAuth 2.1, as the MCP authorization spec uses it: sign-in at the door.
 
 plink is the gate that checks each MCP call against a grant before it
 reaches the tools. Design and prior art: [`docs/design.md`](docs/design.md).
@@ -48,8 +59,9 @@ anything of value.**
 - **Task delegation.** A worker can run a model of its own on a caller's
   task, with the model's tool calls held to the caller's grant. A task can
   carry files in and return files.
-- **Sandboxed model.** On Linux 6.2 or later the model's command is
-  confined to its own directory plus the paths the operator names.
+- **Sandboxed model.** On Linux 6.2 or later the model's command can
+  read system files and its own directory, write its own directory, and
+  open nothing else except the paths the operator names.
 - **Mailbox.** Sealed letters let a caller leave a task for a worker that
   is offline and collect the answer later.
 - **HTTP door.** An MCP-over-HTTP endpoint for hosted assistants that
@@ -74,10 +86,11 @@ What else does part of this:
 | Tool | Does | Does not |
 |---|---|---|
 | A tunnel service with a token on the MCP server | Makes a server behind a router reachable over HTTPS | Limit tools, arguments, call count or time for each client |
-| [Tenuo](https://github.com/tenuo-ai/tenuo) | Signed, holder-bound, narrowable grants for tool calls | Connect machines or carry the calls |
+| [Tenuo](https://github.com/tenuo-ai/tenuo) | Signed, holder-bound, narrowable grants for tool calls, checked inside an MCP server or at a service's edge | Reach a machine behind a router |
 | An MCP gateway such as [agentgateway](https://github.com/agentgateway/agentgateway) | Keys, OAuth and role policy in front of MCP servers | Grants a caller carries and can narrow; connections by key |
 
-More in [`docs/design.md`](docs/design.md), section 9.
+The Tenuo and agentgateway rows are taken from their READMEs. Neither
+was run. More in [`docs/design.md`](docs/design.md), section 9.
 
 ## Install
 
@@ -490,12 +503,12 @@ The redirect address on the page is where the authorization is sent. A
 client registered by someone else shows an address that person controls,
 so confirm it belongs to your assistant before entering a code.
 
-Documented support per assistant, as read on 2026-12-23. None of it has
-been tested against the real services:
+Support per assistant, from each vendor's documentation as read in
+December 2026. Of these, only Claude with a bearer key has been run:
 
 | Assistant | Bearer key | OAuth | Other conditions |
 |---|---|---|---|
-| Claude (custom connector) | yes, as a request header | yes, with dynamic registration | |
+| Claude (custom connector) | yes, as an API key sent in the `Authorization` header | yes, with dynamic registration | |
 | Gemini app (custom app) | no | yes: dynamic registration, or a client ID and secret typed in | US, 18+, personal Google account |
 | Muse (custom connector) | yes | yes | created by asking Muse in chat; which registration it uses is not documented |
 
@@ -548,15 +561,23 @@ Verified:
 - The door's OAuth with the MCP TypeScript SDK's client (1.32.3), and
   its bearer keys with the MCP Inspector command line (2.20.0), over
   loopback.
+- `plink connect` with the MCP Inspector command line as its client,
+  over loopback.
+- Gemini's custom app, up to the door's approval page: Google's servers
+  read the door's metadata and registered a client, and the page opened
+  in a browser.
 
 Not verified:
 
-- Gemini, Muse, or any assistant signing in by OAuth. The door's approval
-  page has not been opened in a browser; the tests post its form the way
-  a browser is specified to.
+- A sign-in by OAuth completed by Gemini, Muse or any other hosted
+  assistant, or a tool call after one. No pairing code has been
+  entered on the approval page in a browser; the tests post its form the
+  way a browser is specified to.
+- Muse by any method.
 - A model as a worker's brain, and any agent program inside the sandbox.
 - The mailbox on a server.
-- A stock MCP client on `plink connect`.
+- Claude Code, Codex, Gemini CLI or any other agent program as the client
+  of `plink connect`.
 - The sandbox on kernels other than Linux 7.3. What a kernel older than
   7.1 gets was tested on 7.3 by leaving out the newer Landlock rules.
 - Any proxy other than Caddy.
