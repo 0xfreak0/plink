@@ -509,10 +509,16 @@ fn a_prompt_and_a_picture_go_out_and_a_picture_comes_back() {
     // A stand-in for a model that makes pictures: it sends back what it
     // was handed, turned end for end after the PNG signature.
     let painter = r#"read -r prompt; echo "painted: $prompt"; { head -c 8 in/01.png; tail -c +9 in/01.png | rev; } > out/picture.png"#;
+    let mut flags = vec!["--allow", &s.caller, "--brain", painter];
+    // Only Linux can confine a model, and a worker elsewhere has to be
+    // told to run one all the same.
+    if !cfg!(target_os = "linux") {
+        flags.push("--brain-unsandboxed");
+    }
     let worker = serve_with(
         &s.dir.path().join("worker"),
         &s.owner,
-        &["--allow", &s.caller, "--brain", painter],
+        &flags,
         &[PLINK, "toolbox"],
     );
     let limits = [
@@ -806,7 +812,9 @@ fn print_config_gives_an_mcp_client_absolute_paths() {
         .iter()
         .map(|a| a.as_str().unwrap())
         .collect();
-    let dir = std::path::absolute(s.dir.path()).unwrap();
+    // As the command sees it: on macOS the temporary directory is reached
+    // through a link.
+    let dir = s.dir.path().canonicalize().unwrap();
     assert_eq!(
         args,
         [

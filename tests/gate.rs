@@ -102,11 +102,13 @@ fn open(dir: &Path, owner: &PrivateKey, id: &str, brain: Option<&str>) -> Arc<Ga
 
 /// The test binary stands in for the model's own program, so the model
 /// may read it. `confined: false` is the control: the same model with
-/// nothing between it and the disk.
+/// nothing between it and the disk. Only Linux can confine a model, so
+/// elsewhere every model runs as the control does, and the tests of what
+/// confinement stops are left out.
 fn sandbox(confined: bool) -> plink::brain::Sandbox {
     plink::brain::Sandbox {
         read: vec![PLINK.into()],
-        unsandboxed: !confined,
+        unsandboxed: !confined || !cfg!(target_os = "linux"),
         ..Default::default()
     }
     .checked()
@@ -1193,6 +1195,7 @@ echo finished
     )
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_model_told_to_read_a_file_is_stopped_by_the_grant_and_by_the_sandbox() {
     let dir = TempDir::new().unwrap();
@@ -1383,7 +1386,9 @@ async fn a_model_cannot_point_its_out_directory_at_the_workers_files() {
     // A confined model cannot move the directory it was put in.
     let said = told(&worker, &caller, &token, &script).await;
     assert!(!said.contains(SECRET), "{said}");
-    assert!(!said.contains("swapped"), "{said}");
+    if cfg!(target_os = "linux") {
+        assert!(!said.contains("swapped"), "{said}");
+    }
 
     // One that is not confined can, and the gate still reads what the
     // model left where it was put, and not what is there by name.
@@ -1468,6 +1473,7 @@ async fn a_model_cannot_break_its_session_with_a_malformed_request() {
 /// A kernel before Linux 7.1 cannot hold a model to the Unix sockets in
 /// its own directory, so there the model is given none. Its way back to
 /// the gate has to work all the same.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_model_reaches_the_gate_where_it_may_make_no_unix_socket() {
     for kernel in [8, 5] {
@@ -1512,8 +1518,10 @@ echo finished"#
     for turn in 0..30 {
         assert!(said.contains(&format!("turn {turn}.")), "{turn}: {said}");
     }
-    for word in ["REMOVED", "MOVED", "ADDED", "LISTED"] {
-        assert!(!said.contains(word), "{said}");
+    if cfg!(target_os = "linux") {
+        for word in ["REMOVED", "MOVED", "ADDED", "LISTED"] {
+            assert!(!said.contains(word), "{said}");
+        }
     }
     assert!(said.contains("finished"), "{said}");
 }
