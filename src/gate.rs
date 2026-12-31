@@ -1409,7 +1409,7 @@ fn block_of(name: &str, bytes: Vec<u8>) -> Value {
 
 /// Opens `name` in `dir` itself: not what a link of that name points to,
 /// and without waiting on a pipe that nobody writes to.
-fn open_at(dir: &File, name: &CStr, flags: libc::c_int) -> std::io::Result<File> {
+pub(crate) fn open_at(dir: &File, name: &CStr, flags: libc::c_int) -> std::io::Result<File> {
     let flags = flags | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
     // SAFETY: `name` is a C string that outlives the call.
     let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };

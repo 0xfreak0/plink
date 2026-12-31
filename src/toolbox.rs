@@ -1,14 +1,15 @@
 //! A sample MCP server, so that a first run has something to serve:
 //! `plink serve -- plink toolbox --files ./shared`.
 
-use std::fs::{self, OpenOptions};
+use std::ffi::CString;
+use std::fs::{self, File};
 use std::io::Read;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
+use crate::gate::open_at;
 use crate::server::Tools;
 
 /// Largest file `read_file` returns.
@@ -33,22 +34,23 @@ impl Toolbox {
         // Resolve links and `..` first, then compare: a path that leaves the
         // directory by any route is outside it.
         let full = fs::canonicalize(root.join(path)).map_err(|_| absent())?;
-        if !full.starts_with(root) {
-            return Err(absent());
+        let within = full.strip_prefix(root).map_err(|_| absent())?;
+        // Go there from the served directory one name at a time, through
+        // no link: a directory on the way that has been swapped for a
+        // link since the lookup is not followed out, and what is checked
+        // is what is read. A pipe does not hold the server up.
+        let mut file = File::open(root).map_err(|_| absent())?;
+        let mut names = within.components().peekable();
+        while let Some(name) = names.next() {
+            let name = CString::new(name.as_os_str().as_bytes()).map_err(|_| absent())?;
+            let kind = match names.peek() {
+                Some(_) => libc::O_DIRECTORY,
+                None => 0,
+            };
+            file = open_at(&file, &name, kind).map_err(|_| absent())?;
         }
-        // Open once and ask everything else of the open file, so that what
-        // is checked is what is read. A link put there since the lookup is
-        // not followed, and a pipe does not hold the server up.
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&full)
-            .map_err(|_| absent())?;
         let meta = file.metadata().map_err(|_| absent())?;
-        // Where the open file really is, should a directory on the way
-        // have been swapped for a link.
-        let opened = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()));
-        if !meta.is_file() || !opened.is_ok_and(|at| at.starts_with(root)) {
+        if !meta.is_file() {
             return Err(absent());
         }
         if meta.len() > MAX_FILE {
@@ -126,6 +128,10 @@ mod tests {
 
         assert_eq!(toolbox.read_file("notes.txt").unwrap(), "notes");
         assert_eq!(toolbox.read_file("inside").unwrap(), "notes");
+        fs::create_dir_all(served.join("a/b")).unwrap();
+        fs::write(served.join("a/b/deep.txt"), "deep").unwrap();
+        assert_eq!(toolbox.read_file("a/b/deep.txt").unwrap(), "deep");
+        assert_eq!(toolbox.read_file("a/../notes.txt").unwrap(), "notes");
         let outside = dir.path().join("outside.txt");
         // Whatever is not served is refused in the same words.
         let said = |path: &str| {
