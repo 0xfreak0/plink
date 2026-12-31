@@ -115,8 +115,8 @@ From source, with Rust 1.91 or later:
 cargo install --locked --git https://github.com/0xfreak0/plink
 ```
 
-Linux is the tested platform. On macOS plink builds, but one unit test
-fails there and the integration tests have not run; see
+Linux is the tested platform. On macOS a CI job builds plink and runs
+the tests, without the model's sandbox, which exists on Linux only; see
 [docs/limits.md](docs/limits.md). Windows is not supported.
 
 ## Documentation

@@ -164,9 +164,9 @@
   first request of that conversation is allowed.
 - Linux is the tested platform. The model's sandbox exists on Linux only.
   Windows is not supported.
-- macOS: plink builds in CI (`macos-latest`). One unit test fails there:
-  the sample toolbox refuses `notes.txt` in its served directory with "no
-  such file in the served directory". The integration tests stop at that
-  failure and have not run on macOS. The CI job does not block merges.
+- macOS: a CI job (`macos-latest`) builds plink and runs the tests. The
+  ten tests of the model's sandbox are compiled for Linux only and do not
+  run there. The job does not block merges. Nothing has been run by hand
+  on macOS.
 - `chrono`, a dependency of the OAuth library, is unmaintained
   (RUSTSEC-2026-0543). No vulnerability is known in it.
