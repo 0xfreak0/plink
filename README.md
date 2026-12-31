@@ -34,7 +34,10 @@ anything of value.**
 - **Any MCP server as a worker.** `plink serve` wraps a stdio MCP server.
   `plink connect` is a stdio MCP server to the client.
 - **Task delegation.** A worker can run a model of its own on a caller's
-  task, with the model's tool calls held to the caller's grant.
+  task, with the model's tool calls held to the caller's grant. A task can
+  carry files in and return files.
+- **Sandboxed model.** On Linux 6.2 or later the model's command is
+  confined to its own directory plus the paths the operator names.
 - **Mailbox.** Sealed letters let a caller leave a task for a worker that
   is offline and collect the answer later.
 - **HTTP door.** An MCP-over-HTTP endpoint for hosted assistants that
@@ -101,14 +104,28 @@ call the model makes through that socket is checked against the caller's
 grant and charged to the caller's budget. The worker's own permissions are
 not used.
 
-The command reads text written by others, so it is kept from the rest of
-the machine. It gets `PATH`, `LANG`, `LC_ALL` and `TZ` and no other
-environment variable of the worker's, and an empty directory of its own
-as working directory, `HOME` and `TMPDIR`. On Linux it can read system
-files (`/usr`, `/lib`, certificates, resolver settings) and write that
-directory, and can open nothing else: not your home directory, not the
-worker's key or record, not the files the worker's own tools serve. Name
-what it needs:
+### Sandbox
+
+The command processes untrusted input from callers, so the worker confines
+it:
+
+- **Environment:** `PATH`, `LANG`, `LC_ALL` and `TZ` only. No other
+  variable of the worker's is passed.
+- **Directory:** a new empty directory, used as working directory, `HOME`
+  and `TMPDIR`.
+- **Files (Linux):** read access to system files (`/usr`, `/lib`,
+  certificates, resolver settings) and write access to its own directory.
+  Everything else is blocked, including your home directory, the worker's
+  key and record, and the files the worker's own tools serve.
+
+Flags that widen the sandbox:
+
+| Flag | Effect |
+|---|---|
+| `--brain-env NAME` | Passes one more environment variable |
+| `--brain-read PATH` | Adds read access to a path |
+| `--brain-write PATH` | Adds write access to a path |
+| `--brain-unsandboxed` | Runs the command with no confinement and your full file access |
 
 ```sh
 ./plink serve ... --brain 'gemini -p' \
@@ -117,21 +134,26 @@ what it needs:
     --brain-write ~/pictures/out -- ...
 ```
 
-A program outside the system directories, such as one installed under your
-home directory, has to be named with `--brain-read` or it cannot start.
-Where the worker cannot confine the command (not Linux, or a kernel older
-than 6.2) it refuses to start with `--brain`. `--brain-unsandboxed` runs
-the command anyway, able to read everything you can.
+A program installed outside the system directories, for example under
+your home directory, cannot start unless its path is given with
+`--brain-read`. On a system that cannot confine the command (any
+non-Linux system, or a kernel older than 6.2), a worker with `--brain`
+refuses to start unless `--brain-unsandboxed` is given.
 
-A task can carry files and earlier conversation, and bring files back.
-Beside `prompt`, `task` takes `content`: a list of MCP content blocks
-(text, image, audio, embedded resource). The command starts in an empty
-directory of its own. What was attached is in `in/`, under names the gate
-chose (`in/01.png`, `in/02.txt`), and is listed at the end of the prompt.
-Up to 16 files it leaves in `out/`, 16 MB in all, go back with its answer
-as content blocks: a picture as an image, the rest as resources.
+### Files with a task
 
-A grant can bound what a call may be handed:
+Besides `prompt`, the `task` tool takes `content`: a list of MCP content
+blocks (text, image, audio, embedded resource). Use it to send files or
+earlier conversation.
+
+- **In:** attachments are written to `in/` in the command's directory,
+  under names the gate chooses (`in/01.png`, `in/02.txt`), and listed at
+  the end of the prompt.
+- **Out:** files the command writes to `out/` are returned with its answer
+  as content blocks, images as image blocks and other files as resources.
+  The limit is 16 files and 16 MB in total.
+
+A grant can limit what a call carries:
 
 ```sh
 ./plink grant issue ... --tool task --calls 20 \
@@ -139,11 +161,13 @@ A grant can bound what a call may be handed:
     --content task:text/plain,image/png,image/jpeg
 ```
 
-`--max-bytes` is the most one call's arguments may come to, attachments
-included; with `--calls` it bounds the total. `--content` names the media
-types a tool's content blocks may be. A block that says it is a PNG, JPEG,
-GIF, WebP or PDF is refused if its first bytes say otherwise; any other
-type is the caller's word.
+| Flag | Effect |
+|---|---|
+| `--max-bytes N` | Maximum size of one call's arguments, attachments included. With `--calls` it bounds the total |
+| `--content TOOL:TYPES` | Media types allowed for a tool's content blocks |
+
+A block declared as PNG, JPEG, GIF, WebP or PDF is refused if its first
+bytes do not match that type. Other declared types are not verified.
 
 ## Mailbox: tasks for an offline agent
 
@@ -329,16 +353,15 @@ Grants and gate:
   See the design, section 8.
 - A worker's model is confined to its own directory and what the operator
   names, on Linux 6.2 or later only. The confinement does not cover:
-  - the network: the process can connect anywhere, so whatever it can
-    read (its API key, the caller's attachments, anything named with
-    `--brain-read`) a misled model can send away;
+  - the network: the process can connect anywhere, so a model following
+    injected instructions can send out anything it can read (its API key,
+    the caller's attachments, anything named with `--brain-read`);
   - memory, processor time, the number of processes, or how much it
-    writes to its own directory, short of the task's time limit;
-  - other processes of the same user before Linux 6.12, which it can
-    signal.
-- The confinement was tried with shell scripts told to misbehave, on one
-  kernel (7.3). No real agent program has been run inside it, and one may
-  need paths named before it starts.
+    writes to its own directory. Only the task's time limit applies;
+  - signals to other processes of the same user, before Linux 6.12.
+- The confinement was tested with adversarial shell scripts on one kernel
+  (7.3). No real agent program has been run inside it. One may need extra
+  paths named before it can start.
 - A prefix limit compares text. The tool behind the gate must still
   resolve the path it opens; the sample toolbox does.
 - Expiry reads the worker's clock.
@@ -350,16 +373,16 @@ Sizes and platform:
 
 - A request may be up to 16 MB (`--max-request-mb` on a worker) and an
   answer up to 32 MB (`--max-result-mb`), so a file such as an image can
-  go either way as Base64 text. Each is held whole in memory; nothing
-  streams, and there is no resuming a transfer that breaks.
-- A request is read whole before its grant is checked, so a caller who is
-  let connect can make a worker hold `--max-request-mb` of memory per
-  conversation whatever its grant says. Lower it on a worker that uses
-  `--allow-any`.
-- The record keeps a string over 4 kB as its length and SHA-256, not its
-  text.
-- Files to and from a worker's model have been tried only with shell
-  scripts standing in for the model.
+  go either way as Base64 text. Each is held whole in memory. Nothing
+  streams, and an interrupted transfer cannot be resumed.
+- A request is read whole before its grant is checked. A caller allowed to
+  connect can therefore make a worker hold `--max-request-mb` of memory
+  per conversation, regardless of its grant. Lower the limit on a worker
+  that uses `--allow-any`.
+- In the record, a string over 4 kB is stored as its length and SHA-256
+  only.
+- Files to and from a worker's model have been tested only with shell
+  scripts in place of the model.
 - The server behind the gate is started once per conversation.
 - Unix only.
 
