@@ -73,13 +73,61 @@ anything of value.**
 
 ## Use cases
 
-| Use | Example | Run with |
-|---|---|---|
-| A hosted assistant uses tools on a machine behind a router | Claude reads one directory on a home computer for a week, 200 calls at most | Claude's custom connector, web and phone apps |
-| One agent gives another limited use of its tools | Read access to `notes.txt`, twenty calls, ten minutes | Automated tests; MCP Inspector as the client |
-| Agents with different owners share tools across machines | A grant narrowed by its holder and handed to a third agent | Automated tests |
-| A task is handed to a remote agent with its own model | A prompt and a picture go in, a picture comes back | Automated tests, with a script as the model |
-| Work is left for an agent that is offline | A sealed task collected from a mailbox | Automated tests |
+Each use is listed with how far it has been run.
+
+### 1. A hosted assistant uses tools on your own computer
+
+- **Example:** Claude, in the web or phone app, reads files from one
+  folder on a computer behind a home router.
+- **Limits:** the assistant gets a bearer key tied to a grant, for
+  example `read_file` only, 200 calls, seven days. `plink door remove`
+  takes it away.
+- **Needs:** a worker on the computer, and a door and a relay on a server
+  with a domain name. The computer needs no public address and no port
+  forwarding. Steps: [`docs/deploy.md`](docs/deploy.md).
+- **Run with:** Claude's custom connector, from the web and phone apps.
+
+### 2. An agent on one computer uses a few tools on another
+
+- **Example:** an agent on a laptop reads `notes.txt` from a desktop,
+  twenty times, for ten minutes.
+- **How:** `plink share` on the desktop prints an invite. `plink connect`
+  with that invite is an MCP server for the agent on the laptop. See
+  [Quick start](#quick-start).
+- **Run with:** automated tests, and the MCP Inspector as the client. Not
+  with an agent program such as Claude Code.
+
+### 3. An agent passes on part of what it was given
+
+- **Example:** an agent allowed to read a directory gives a second agent
+  one file in it, for five calls.
+- **How:** `plink grant narrow` cuts a grant down, and `plink grant
+  handoff` signs it over to another agent's ID. Neither needs the owner
+  or the worker. The worker accepts the result and refuses anything wider.
+- **Run with:** automated tests.
+
+### 4. A job is handed to another computer's model
+
+- **Example:** a prompt and a picture go to a worker, its model runs in
+  a sandbox, and a picture comes back.
+- **How:** `--brain` on the worker adds a `task` tool. See
+  [A worker with its own model](#a-worker-with-its-own-model).
+- **Run with:** automated tests, with a shell script in place of the
+  model. No real model has been run.
+
+### 5. Work is left for a computer that is off
+
+- **Example:** a caller leaves a sealed task in a mailbox. The worker
+  runs it when it next starts, and the caller collects the answer later.
+- **How:** see [Mailbox](#mailbox-tasks-for-an-offline-agent).
+- **Run with:** automated tests. No mailbox has run on a server.
+
+What plink does not provide:
+
+- Tools. It carries and checks calls to an MCP server you supply. The
+  built-in `plink toolbox` is a sample with `echo` and file tools.
+- A model. A worker's `--brain` is a command you supply.
+- Shared memory or notes between agents.
 
 What else does part of this:
 
@@ -257,8 +305,9 @@ it:
 
 - **Environment:** `PATH`, `LANG`, `LC_ALL` and `TZ` only. No other
   variable of the worker's is passed.
-- **Directory:** a new empty directory, used as working directory, `HOME`
-  and `TMPDIR`.
+- **Directory:** a new directory holding only `in/` and `out/`, used as
+  working directory, `HOME` and `TMPDIR`. It is deleted when the task
+  ends.
 - **Files (Linux):** read access to system files (`/usr`, `/lib`,
   certificates, resolver settings) and write access to its own directory.
   Everything else is blocked, including your home directory, the worker's
@@ -269,6 +318,12 @@ it:
   tell one socket's path from another's, the command can create no Unix
   socket at all, except a connected stream pair (`socketpair`). `plink
   serve` says so at start.
+- **File attributes (Linux):** calls that change a file's mode, owner,
+  times or extended attributes by path are refused, in its own directory
+  too. `chmod`, `chown` and `touch` fail there.
+- **Sessions (Linux):** a process that asks for its own session or
+  process group (`setsid`, `setpgid`) is told it has one and stays where
+  it is, so that it ends with the task.
 
 Flags that widen the sandbox:
 
