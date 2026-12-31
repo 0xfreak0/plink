@@ -1,7 +1,7 @@
 # plink: design
 
-Status: sections 4 and 10 are built and tested on one machine; what is
-not is listed in the README. Written 2026-12-23; versions and links
+Status: sections 4 and 10 are built. What has been verified is listed
+in the README. Written 2026-12-23; versions and links
 were checked that day. Where a claim was not checked against its
 source, it says so.
 
@@ -500,55 +500,25 @@ One binary, about 7,200 lines, and 4,300 of tests.
     setup`: the steps differ by machine and by who holds the owner's
     key, and a command that guessed would hide that choice.
 
-How far each has been run:
+Verified by automated tests, with tools, mailbox and model as real
+processes and iroh over loopback: the gate, grants, letters, the door,
+its OAuth, grants per label, waiting after wrong keys, files with a
+task, and the sandbox (Linux 7.3, each case with an unconfined
+control).
 
-- The gate, grants and letters: by automated tests, with the tools and
-  the mailbox as real processes.
-- iroh: by automated tests between processes on one machine, over
-  loopback, including the refusal of a caller without the hybrid key
-  exchange.
-- A relay: once, by hand, against a local `iroh-relay --dev`, which
-  speaks plain HTTP. A relay behind TLS has not been tried.
-- mDNS: once, by hand, on one machine.
-- n0's relays and address lookup: once, by hand, with both ends on one
-  machine.
-- The door: by automated tests over HTTP on loopback, and once by hand
-  with the MCP Inspector's command line (2.20.0), which opened with the
-  older `initialize` handshake, listed tools, called one and was
-  refused another.
-- The sandbox: by automated tests on Linux 7.3, each with the same
-  script run unconfined as a control. One has a model that obeys what
-  it reads told to fetch a file by tool call and by `cat`: the grant
-  refuses the first and the sandbox the second. No real agent program
-  has been run inside it.
-- Files with a task: by automated tests, over iroh between processes
-  on one machine, with a shell script standing in for a model that
-  makes pictures. No model that makes pictures has been tried.
-- The one-owner setup: rehearsed once by hand on one machine, with
-  loopback addresses, a relay from `deploy/relay.toml`, and Caddy with
-  its own certificate in front of the door. A key not on the relay's
-  list did not get through it. The unit files pass `systemd-analyze
-  verify` and have not run under systemd. The relay has not been
-  behind the proxy: plink trusts only public certificate authorities
-  for a relay, so that needs a real domain.
-- Grants per label and waiting after wrong keys: by automated tests on
-  loopback, one of them through the command line and over iroh, with
-  the owner revoking one assistant's grant at the worker. The waiting
-  was also run once by hand behind Caddy 2.11.9 over TLS with Caddy's
-  own certificate, on one machine: six wrong keys were answered 401,
-  the seventh and then the right key 429, and after the wait the right
-  key was let in. The client had written an `X-Forwarded-For` of its
-  own, and Caddy replaced it. This is the only time a TLS proxy has
-  been in front of the door.
-- The door's OAuth: by automated tests that play a client and several
-  attackers over HTTP, and once by hand with the MCP TypeScript SDK's
-  client (1.32.3), which was refused, found the metadata, registered,
-  was sent to the page, exchanged its code, listed tools and called
-  one. After `unpair` the same client was refused; it raised an error
-  and did not start a new sign-in.
-- Not at all: two machines, any NAT, a real model as the worker's
-  brain, a stock MCP client driving `plink connect`, a hosted assistant
-  at the door, a proxy with a certificate a browser trusts.
+Verified on one deployment (Ubuntu 24.04, Linux 6.8, Caddy 2.11.9,
+iroh-relay 1.7.0): the door and a relay behind a proxy with Let's
+Encrypt certificates under systemd, a worker on a second server, a
+worker behind a home router reached through the relay, Claude's custom
+connector with a bearer key, and revocation at the worker.
+
+Verified with other clients over loopback: the door with the MCP
+Inspector command line (2.20.0), its OAuth with the MCP TypeScript
+SDK's client (1.32.3), mDNS, and n0's relays and address lookup.
+
+Not verified: Gemini, Muse, OAuth with a hosted assistant, a model as
+the worker's brain, an agent program inside the sandbox, a stock MCP
+client driving `plink connect`, the mailbox on a server.
 
 Tests, by scenario:
 

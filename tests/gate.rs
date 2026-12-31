@@ -1087,6 +1087,54 @@ async fn a_grant_bounds_what_a_task_may_be_handed() {
 }
 
 #[tokio::test]
+async fn an_argument_called_content_is_the_tools_own_unless_the_grant_limits_types() {
+    let worker = Worker::new(None);
+    let caller = agent();
+    let arguments = || json!({"text": "hi", "content": "any text"});
+
+    // No limit on types: the argument goes to the tool as it is.
+    let token = worker.grant(&caller, tools(&["echo"]));
+    assert_eq!(
+        worker
+            .call(&caller, &token, "echo", arguments())
+            .await
+            .unwrap(),
+        "hi"
+    );
+    // A tool the grant does not name is refused for that reason.
+    let why = worker
+        .call(
+            &caller,
+            &token,
+            "read_file",
+            json!({"path": "notes.txt", "content": "x"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(why.contains("does not cover the tool"), "{why}");
+
+    // A limit on types cannot be met by content that is not blocks.
+    let terms = Terms {
+        content: vec![("echo".into(), vec!["text/plain".into()])],
+        ..tools(&["echo"])
+    };
+    let token = worker.grant(&caller, terms);
+    let why = worker
+        .call(&caller, &token, "echo", arguments())
+        .await
+        .unwrap_err();
+    assert!(
+        why.contains("\"content\" is a list of content blocks"),
+        "{why}"
+    );
+    let blocks = json!({"text": "hi", "content": [{"type": "text", "text": "t"}]});
+    assert_eq!(
+        worker.call(&caller, &token, "echo", blocks).await.unwrap(),
+        "hi"
+    );
+}
+
+#[tokio::test]
 async fn a_worker_can_take_smaller_requests_than_the_default() {
     let dir = TempDir::new().unwrap();
     let owner = PrivateKey::new();
@@ -1499,54 +1547,6 @@ async fn a_task_leaves_nothing_behind_even_if_the_model_locks_a_directory() {
         "{} is still there",
         work.display()
     );
-}
-
-#[tokio::test]
-async fn an_argument_named_content_is_the_tools_own_business() {
-    let worker = Worker::new(None);
-    let caller = agent();
-    let token = worker.grant(&caller, tools(&["echo"]));
-    for content in [json!("hello"), json!(["a", "b"]), json!({"k": 1})] {
-        let said = worker
-            .call(
-                &caller,
-                &token,
-                "echo",
-                json!({"text": "hi", "content": content}),
-            )
-            .await;
-        assert_eq!(said, Ok("hi".to_owned()));
-    }
-
-    // Unless the grant limits that tool's content: then what cannot be
-    // read as content is not let through as if it were allowed.
-    let limited = worker.grant(
-        &caller,
-        Terms {
-            content: vec![("echo".into(), vec!["text/plain".into()])],
-            ..tools(&["echo"])
-        },
-    );
-    let text = json!([{"type": "text", "text": "fine"}]);
-    let said = worker
-        .call(
-            &caller,
-            &limited,
-            "echo",
-            json!({"text": "hi", "content": text}),
-        )
-        .await;
-    assert_eq!(said, Ok("hi".to_owned()));
-    let refusal = worker
-        .call(
-            &caller,
-            &limited,
-            "echo",
-            json!({"text": "hi", "content": "hello"}),
-        )
-        .await
-        .unwrap_err();
-    assert!(refusal.starts_with("REFUSED"), "{refusal}");
 }
 
 /// The budget a block of `token` declares, as its note names it.

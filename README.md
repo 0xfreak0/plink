@@ -515,18 +515,32 @@ Every connection requires the hybrid post-quantum key exchange
 
 ## Limitations
 
-Testing:
+Verified:
 
-- Run on one machine only. The tests use real iroh connections over
-  loopback. Tried once each by hand, with both ends on the same machine: a
-  local relay over plain HTTP, mDNS, and `--n0`.
-- Untested: any NAT, a relay behind TLS, a second machine, a real model as
-  a worker's brain, a stock MCP client on `plink connect`.
-- The door has not been used with a hosted assistant. It was driven by the
-  MCP Inspector command line (2.20.0) and by `curl`, and its OAuth by the
-  MCP TypeScript SDK's client (1.32.3), all over loopback with no proxy in
-  front. A proxy was in front once: Caddy, with its own certificate, on
-  the same machine, driven by `curl`.
+- Automated tests cover the gate, grants, letters, the door, OAuth and
+  the sandbox, with real iroh connections over loopback.
+- One deployment following [`docs/deploy.md`](docs/deploy.md): door,
+  relay and Caddy 2.11.9 with Let's Encrypt certificates on one Ubuntu
+  24.04 server under systemd, one worker on a second server under
+  systemd, and one worker behind a home router, reached through the
+  relay.
+- Claude's custom connector with a bearer key, from the web and phone
+  apps.
+- The door's OAuth with the MCP TypeScript SDK's client (1.32.3), and
+  its bearer keys with the MCP Inspector command line (2.20.0), over
+  loopback.
+
+Not verified:
+
+- Gemini, Muse, or any assistant signing in by OAuth. The door's approval
+  page has not been opened in a browser; the tests post its form the way
+  a browser is specified to.
+- A model as a worker's brain, and any agent program inside the sandbox.
+- The mailbox on a server.
+- A stock MCP client on `plink connect`.
+- The sandbox on kernels other than Linux 7.3. What a kernel older than
+  7.1 gets was tested on 7.3 by leaving out the newer Landlock rules.
+- Any proxy other than Caddy.
 
 Door:
 
@@ -550,8 +564,6 @@ Door:
   and are otherwise separate: each has its own conversation with the
   worker, and `door key remove` or `door unpair` leaves the other
   working. `door remove` takes both.
-- The approval page has not been tried in a browser. The tests post the
-  form the way a browser is specified to.
 - The door chooses which grant to present for a label; the worker cannot
   check that choice. Labels are kept apart by the worker only when the
   door holds nothing but each label's own grant.
@@ -565,16 +577,6 @@ Door:
     can make it wait;
   - counts one IPv6 /64 network as one source, and someone with a
     larger block has many.
-- Grants per label were run by automated tests only.
-- The setup in `docs/deploy.md` was rehearsed once on one machine with
-  loopback addresses. Its unit files have not run under systemd, and
-  nothing in it has run on a server with a public address.
-- Waiting after wrong keys was run by automated tests, where the test
-  wrote the source address, and once by hand behind Caddy 2.11.9 with
-  its own certificate, on one machine. Caddy replaced an
-  `X-Forwarded-For` the client had written with the address it saw. No
-  other proxy, no certificate a browser would trust and no request from
-  another machine has been tried.
 
 Letters:
 
@@ -621,12 +623,8 @@ Grants and gate:
   (`systemd-resolved`, `nscd`) are refused as well. On the one system
   this was tried on, lookups then went on to DNS and succeeded; a system
   whose `nsswitch.conf` stops at the daemon will fail to resolve names.
-- The confinement was tested with adversarial shell and Python scripts on
-  one kernel (7.3). No real agent program has been run inside it. One may
-  need extra paths named before it can start. What an older kernel gets
-  was tested on 7.3 by leaving out the newer Landlock rules, not on an
-  older kernel. The refusal of x32 system calls has not been exercised on
-  a kernel where it applies.
+- An agent program run as the model may need extra paths named before
+  it can start.
 - The model's standard error goes to the worker's log, a bounded amount
   per task, with control characters removed.
 - Time limits that are not flags: the server behind the gate has ten
