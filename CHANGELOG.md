@@ -6,6 +6,10 @@ minor version may change commands, flags and stored formats.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-31
+
+No change to the program since 0.1.0.
+
 ### Fixed
 
 - The release workflow skips build attestation while the repository is
@@ -114,5 +118,6 @@ read or do what its grant did not allow.
 - A model answer over the limit was cut short or hung until the timeout.
 - Key files are created whole or not at all.
 
-[Unreleased]: https://github.com/0xfreak0/plink/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/0xfreak0/plink/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/0xfreak0/plink/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/0xfreak0/plink/releases/tag/v0.1.0
