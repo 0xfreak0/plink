@@ -2,9 +2,11 @@
 //! cloud and can only reach an MCP server at a public HTTPS address.
 //!
 //! The door speaks MCP's Streamable HTTP binding on one side and plink on
-//! the other. To the worker it is an ordinary caller with a key and a
-//! grant of its own; whoever presents one of the door's bearer keys acts
-//! under that grant.
+//! the other. To a worker it is an ordinary caller with a key and grants
+//! of its own. Each assistant is let in under a label, and acts under
+//! the grant kept for that label, or under the door's own when the label
+//! has none. The worker checks that grant on every call, as it does any
+//! caller's: the door only chooses which one to present.
 //!
 //! What this gives up, next to two agents that both run plink:
 //!
@@ -21,13 +23,13 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
@@ -46,10 +48,11 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::audit::Audit;
+use crate::backoff::{self, Backoff};
 use crate::connect::present;
 use crate::lines::{MAX_REQUEST, read_line, write_line};
 use crate::oauth::{self, OAuth};
-use crate::strict;
+use crate::{grant, split_invite, strict};
 
 /// The one path the door answers on.
 pub const PATH: &str = "/mcp";
@@ -66,15 +69,19 @@ pub struct Wire {
 }
 
 type Dialling = Pin<Box<dyn Future<Output = Result<Wire>> + Send>>;
-/// How the door reaches its worker. Called again whenever a conversation
-/// has ended and another request arrives.
-pub type Dial = Arc<dyn Fn() -> Dialling + Send + Sync>;
+/// How the door reaches a worker, named as a ticket or an endpoint ID.
+/// Called again whenever a conversation has ended and another request
+/// arrives.
+pub type Dial = Arc<dyn Fn(&str) -> Dialling + Send + Sync>;
 
 pub struct Config {
-    /// Where the door keeps its bearer keys and its record.
+    /// Where the door keeps its bearer keys, its grants and its record.
     pub dir: PathBuf,
-    /// The door's own grant on the worker.
-    pub grant: String,
+    /// The worker to dial for a label whose own grant names none.
+    pub worker: Option<String>,
+    /// The grant to present for a label that has none of its own. Without
+    /// one, such a label is refused.
+    pub grant: Option<String>,
     /// `Origin` values a browser may present. Anything that is not a
     /// browser sends none, and is let through.
     pub origins: Vec<String>,
@@ -93,9 +100,29 @@ pub struct Door {
     config: Config,
     dial: Dial,
     asked: Audit,
-    /// One conversation with the worker per bearer key, so that one
-    /// assistant's handshake never lands in another's session.
-    links: Mutex<HashMap<String, Link>>,
+    /// One conversation with a worker per label, so that one assistant's
+    /// handshake never lands in another's session.
+    links: Mutex<HashMap<String, (String, Link)>>,
+    backoff: Mutex<Backoff>,
+    /// When a wrong credential was last written to the record, and how
+    /// many have gone unwritten since.
+    unwritten: Mutex<(Option<Instant>, u64)>,
+}
+
+/// How an assistant showed who it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    Key,
+    OAuth,
+}
+
+impl By {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Key => "key",
+            Self::OAuth => "oauth",
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -142,11 +169,10 @@ fn write_keys(dir: &Path, keys: &[(String, String)]) -> std::io::Result<()> {
 /// Makes a bearer key under `label` and returns it. This is the only time
 /// the key exists outside the assistant it is given to.
 pub fn new_key(dir: &Path, label: &str) -> Result<String> {
-    let plain = !label.is_empty()
-        && label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    ensure!(plain, "a label is letters, digits, - and _");
+    ensure!(
+        oauth::plain_label(label),
+        "a label is letters, digits, - and _"
+    );
     let mut keys = read_keys(dir)?;
     ensure!(
         keys.iter().all(|(l, _)| l != label),
@@ -167,7 +193,15 @@ pub fn remove_key(dir: &Path, label: &str) -> Result<()> {
     let before = keys.len();
     keys.retain(|(l, _)| l != label);
     ensure!(keys.len() < before, "there is no key called {label}");
-    Ok(write_keys(dir, &keys)?)
+    write_keys(dir, &keys)?;
+    forget_grant_if_gone(dir, label)
+}
+
+/// Takes away what `label` got by pairing. Returns how many tokens went.
+pub fn unpair(dir: &Path, label: &str) -> Result<usize> {
+    let gone = oauth::unpair(dir, label)?;
+    forget_grant_if_gone(dir, label)?;
+    Ok(gone)
 }
 
 pub fn key_labels(dir: &Path) -> Result<Vec<String>> {
@@ -175,6 +209,142 @@ pub fn key_labels(dir: &Path) -> Result<Vec<String>> {
         .into_iter()
         .map(|(label, _)| label)
         .collect())
+}
+
+// ---------------------------------------------------------------------
+// A grant per label
+
+fn grant_file(dir: &Path, label: &str) -> PathBuf {
+    dir.join("door-grants").join(label)
+}
+
+/// Gives `label` a grant of its own. `text` is a grant, or an invite,
+/// which also says which worker the grant is for. `door` is the door's
+/// ID: a grant held by any other key would be refused by the worker on
+/// every call, so it is refused here, once.
+///
+/// Nothing else about the grant is checked. The worker does that.
+pub fn set_grant(dir: &Path, label: &str, text: &str, door: &str) -> Result<()> {
+    ensure!(
+        oauth::plain_label(label),
+        "a label is letters, digits, - and _"
+    );
+    let text = text.trim();
+    check_grant(text, door)?;
+    let path = grant_file(dir, label);
+    fs::create_dir_all(dir.join("door-grants"))?;
+    let tmp = path.with_extension("tmp");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    writeln!(file, "{text}")?;
+    file.sync_all()?;
+    Ok(fs::rename(tmp, path)?)
+}
+
+/// Whether the door could present this grant, or the one in this invite.
+pub fn check_grant(text: &str, door: &str) -> Result<()> {
+    let text = text.trim();
+    let token = split_invite(text).map_or(text, |(_, grant)| grant);
+    let holder = grant::holder(token).context("that is neither a grant nor an invite")?;
+    ensure!(
+        holder == door,
+        "that grant is held by {holder}, and this door is {door}"
+    );
+    Ok(())
+}
+
+/// Takes `label`'s own grant away. From the next request on it acts
+/// under the door's, or is refused if the door has none.
+pub fn clear_grant(dir: &Path, label: &str) -> Result<bool> {
+    ensure!(
+        oauth::plain_label(label),
+        "a label is letters, digits, - and _"
+    );
+    match fs::remove_file(grant_file(dir, label)) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// A label with no way in keeps no grant, so that a key made under the
+/// same label later does not come into an old one.
+fn forget_grant_if_gone(dir: &Path, label: &str) -> Result<()> {
+    let in_use = key_labels(dir)?.iter().any(|l| l == label)
+        || oauth::paired(dir)?.iter().any(|l| l == label);
+    if !in_use {
+        clear_grant(dir, label)?;
+    }
+    Ok(())
+}
+
+/// The grant kept for `label`, as it was given: a grant or an invite.
+/// The file is read each time, so that a change takes effect at once.
+fn own_grant(dir: &Path, label: &str) -> std::io::Result<Option<String>> {
+    if !oauth::plain_label(label) {
+        return Ok(None);
+    }
+    match fs::read_to_string(grant_file(dir, label)) {
+        Ok(text) => Ok(Some(text.trim().to_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The last block's identifier: what tells one narrowed copy of a grant
+/// from another, in the worker's record and in `plink grant revoke`.
+fn grant_id(token: &str) -> Option<String> {
+    grant::ids(token).ok()?.pop()
+}
+
+/// One label, for a person: how it gets in and what it acts under.
+pub struct Agent {
+    pub label: String,
+    pub key: bool,
+    pub paired: bool,
+    /// The identifier of the label's own grant, if it has one.
+    pub grant: Option<String>,
+    /// The worker its own grant names, if it names one.
+    pub worker: Option<String>,
+}
+
+/// Every label that has a key, tokens or a grant.
+pub fn agents(dir: &Path) -> Result<Vec<Agent>> {
+    let keys = key_labels(dir)?;
+    let paired = oauth::paired(dir)?;
+    let mut labels: Vec<String> = keys.iter().chain(&paired).cloned().collect();
+    if let Ok(entries) = fs::read_dir(dir.join("door-grants")) {
+        labels.extend(
+            entries
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok()),
+        );
+    }
+    labels.retain(|l| oauth::plain_label(l));
+    labels.sort();
+    labels.dedup();
+    labels
+        .into_iter()
+        .map(|label| {
+            let own = own_grant(dir, &label)?;
+            let (worker, token) = match own.as_deref().map(|t| (split_invite(t), t)) {
+                Some((Some((worker, token)), _)) => (Some(worker.to_owned()), Some(token)),
+                Some((None, token)) => (None, Some(token)),
+                None => (None, None),
+            };
+            Ok(Agent {
+                key: keys.contains(&label),
+                paired: paired.contains(&label),
+                grant: token.and_then(grant_id),
+                worker,
+                label,
+            })
+        })
+        .collect()
 }
 
 /// Compares without stopping at the first difference.
@@ -223,9 +393,10 @@ struct Waiting {
     reply: oneshot::Sender<Result<Map<String, Value>, String>>,
 }
 
-/// One conversation with the worker, redialled when it ends.
+/// One conversation with a worker, redialled when it ends.
 struct Conversation {
     dial: Dial,
+    worker: String,
     live: Option<Live>,
     waiting: HashMap<u64, Waiting>,
     max_result: usize,
@@ -257,7 +428,9 @@ impl Conversation {
         if self.live.is_some() {
             return Ok(());
         }
-        let wire = (self.dial)().await.map_err(|e| format!("{e:#}"))?;
+        let wire = (self.dial)(&self.worker)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
         let (tx, lines) = mpsc::channel(64);
         let max = self.max_result;
         tokio::spawn(async move {
@@ -423,6 +596,24 @@ fn reply(status: StatusCode, body: Option<Value>) -> Reply {
     response
 }
 
+/// Where a request came from, as the proxy says. Every connection is the
+/// proxy's, the door being bound to this machine, so the proxy's word is
+/// all there is.
+fn source(headers: &HeaderMap) -> Option<IpAddr> {
+    let last = headers.get_all("x-forwarded-for").iter().next_back()?;
+    backoff::source(last.to_str().ok())
+}
+
+/// The answer to a source that has to wait. Nothing it sent was looked at.
+fn too_many(wait: Duration) -> Reply {
+    let mut response = reply(StatusCode::TOO_MANY_REQUESTS, None);
+    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    response
+}
+
 /// An HTTP error whose body is a JSON-RPC error, as MCP asks.
 fn refuse(status: StatusCode, id: Value, code: i64, message: &str) -> Reply {
     let error = json!({"code": code, "message": message});
@@ -500,30 +691,109 @@ impl Door {
             config,
             dial,
             links: Mutex::new(HashMap::new()),
+            backoff: Mutex::default(),
+            unwritten: Mutex::default(),
         }))
     }
 
-    /// Whose key this is, if it is one of the door's. The keys are read
-    /// each time, so that removing one takes effect at once.
-    fn who(&self, headers: &HeaderMap) -> Option<String> {
-        let key = header_text(headers, "authorization")?.strip_prefix("Bearer ")?;
-        let key = key.trim();
-        let digest = digest(key);
+    /// Whose credential this is, if it is one of the door's. The keys are
+    /// read each time, so that removing one takes effect at once.
+    fn who(&self, presented: &str) -> Option<(String, By)> {
+        let digest = digest(presented);
         let keys = read_keys(&self.config.dir).ok()?;
         // Every entry is compared, whichever matches.
         let found = keys.into_iter().fold(None, |found, (label, known)| {
             if same(&known, &digest) {
-                Some(label)
+                Some((label, By::Key))
             } else {
                 found
             }
         });
-        found.or_else(|| self.oauth.as_ref()?.who(key))
+        found.or_else(|| Some((self.oauth.as_ref()?.who(presented)?, By::OAuth)))
+    }
+
+    /// The worker `label` reaches and the grant it acts under there: its
+    /// own if it has one, else the door's.
+    fn authority(&self, label: &str) -> Result<(String, String), &'static str> {
+        let own = own_grant(&self.config.dir, label)
+            .map_err(|_| "the door could not read this label's grant")?;
+        let (worker, grant) = match own.as_deref().map(|text| (split_invite(text), text)) {
+            Some((Some((worker, grant)), _)) => (Some(worker), grant),
+            Some((None, grant)) => (None, grant),
+            None => (
+                None,
+                self.config
+                    .grant
+                    .as_deref()
+                    .ok_or("the door holds no grant for this label")?,
+            ),
+        };
+        let worker = worker
+            .or(self.config.worker.as_deref())
+            .ok_or("the door knows no worker for this label")?;
+        Ok((worker.to_owned(), grant.to_owned()))
+    }
+
+    /// How long this source has still to wait before the door looks at
+    /// anything it presents.
+    fn waits(&self, from: Option<IpAddr>) -> Option<Duration> {
+        let backoff = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+        backoff.wait(from?, Instant::now())
+    }
+
+    fn passed(&self, from: Option<IpAddr>) {
+        if let Some(from) = from {
+            let mut backoff = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+            backoff.passed(from, Instant::now());
+        }
+    }
+
+    /// Counts a wrong credential against its source and writes it down.
+    /// A flood of them is written as a count, a line a second at most.
+    fn failed(&self, from: Option<IpAddr>, what: &str) {
+        let now = Instant::now();
+        let (failures, wait) = match from {
+            Some(from) => {
+                let mut backoff = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+                backoff.failed(from, now)
+            }
+            None => (0, None),
+        };
+        let more = {
+            let mut unwritten = self.unwritten.lock().unwrap_or_else(|e| e.into_inner());
+            let (last, count) = &mut *unwritten;
+            if last.is_some_and(|last| now.duration_since(last) < Duration::from_secs(1)) {
+                *count += 1;
+                return;
+            }
+            *last = Some(now);
+            std::mem::take(count)
+        };
+        let mut entry = Map::new();
+        entry.insert("refused".into(), what.into());
+        if let Some(from) = from {
+            entry.insert("from".into(), from.to_string().into());
+            entry.insert("failures".into(), failures.into());
+        }
+        if let Some(wait) = wait {
+            entry.insert("made_to_wait".into(), wait.as_secs().into());
+        }
+        if more > 0 {
+            entry.insert("unwritten_before".into(), more.into());
+        }
+        let _ = self.asked.record(entry);
     }
 
     /// The sign-in endpoints, when the door has them.
     async fn sign_in(&self, oauth: &OAuth, request: Request<Incoming>) -> Reply {
         let path = request.uri().path().to_owned();
+        // Where a pairing code, a client secret or a token is presented.
+        let guessable =
+            request.method() == Method::POST && matches!(path.as_str(), "/authorize" | "/token");
+        let from = source(request.headers());
+        if guessable && let Some(wait) = self.waits(from) {
+            return too_many(wait);
+        }
         // The page is the one thing here a browser is meant to post to,
         // and only from itself. The metadata is for anyone to read.
         let origin = header_text(request.headers(), "origin");
@@ -553,6 +823,20 @@ impl Door {
         let Some(answer) = oauth.handle(&ask) else {
             return reply(StatusCode::METHOD_NOT_ALLOWED, None);
         };
+        if guessable {
+            // The page shown again is a pairing code that was not right.
+            let wrong = match path.as_str() {
+                "/authorize" => answer.location.is_none(),
+                _ => answer.status >= 400,
+            };
+            match (wrong, path.as_str()) {
+                (true, "/authorize") => self.failed(from, "wrong pairing code"),
+                (true, _) => self.failed(from, "wrong client secret, code or token"),
+                // A token given is a credential shown to be good.
+                (false, "/token") => self.passed(from),
+                (false, _) => {}
+            }
+        }
         let mut response = Response::new(Full::new(Bytes::from(answer.body)));
         *response.status_mut() =
             StatusCode::from_u16(answer.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -583,27 +867,32 @@ impl Door {
         response
     }
 
-    fn link(&self, label: &str) -> Link {
+    /// `label`'s conversation with `worker`. A label that has been given
+    /// another worker starts over there.
+    fn link(&self, label: &str, worker: &str) -> Link {
         let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
-        links
-            .entry(label.to_owned())
-            .or_insert_with(|| {
-                let (commands, inbox) = mpsc::channel(64);
-                let conversation = Conversation {
-                    dial: self.dial.clone(),
-                    live: None,
-                    waiting: HashMap::new(),
-                    max_result: self.config.max_result,
-                    handshake: Vec::new(),
-                };
-                tokio::spawn(conversation.run(inbox));
-                // IDs start above the one kept for a replayed handshake.
-                Link {
-                    commands,
-                    next: Arc::new(AtomicU64::new(REPLAY + 1)),
-                }
-            })
-            .clone()
+        if let Some((with, link)) = links.get(label)
+            && with == worker
+        {
+            return link.clone();
+        }
+        let (commands, inbox) = mpsc::channel(64);
+        let conversation = Conversation {
+            dial: self.dial.clone(),
+            worker: worker.to_owned(),
+            live: None,
+            waiting: HashMap::new(),
+            max_result: self.config.max_result,
+            handshake: Vec::new(),
+        };
+        tokio::spawn(conversation.run(inbox));
+        // IDs start above the one kept for a replayed handshake.
+        let link = Link {
+            commands,
+            next: Arc::new(AtomicU64::new(REPLAY + 1)),
+        };
+        links.insert(label.to_owned(), (worker.to_owned(), link.clone()));
+        link
     }
 
     async fn handle(&self, request: Request<Incoming>) -> Reply {
@@ -630,7 +919,7 @@ impl Door {
                 "this origin is not allowed",
             );
         }
-        let Some(who) = self.who(&headers) else {
+        let unauthorized = || {
             let mut response = reply(StatusCode::UNAUTHORIZED, None);
             // With sign-in on, a client is told where to find it.
             let bearer = self
@@ -641,8 +930,23 @@ impl Door {
             response
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, bearer);
-            return response;
+            response
         };
+        // A request with no credential at all is how a client finds out
+        // that it needs one. It is not a guess, and is not counted.
+        let Some(presented) = header_text(&headers, "authorization") else {
+            return unauthorized();
+        };
+        let from = source(&headers);
+        if let Some(wait) = self.waits(from) {
+            return too_many(wait);
+        }
+        let presented = presented.strip_prefix("Bearer ").unwrap_or_default().trim();
+        let Some((who, by)) = self.who(presented) else {
+            self.failed(from, "wrong key or token");
+            return unauthorized();
+        };
+        self.passed(from);
         if request.method() != Method::POST {
             // No stream to open and no session to end: every request is
             // its own POST.
@@ -695,7 +999,17 @@ impl Door {
             );
         }
 
-        let link = self.link(&who);
+        let (worker, grant) = match self.authority(&who) {
+            Ok(authority) => authority,
+            Err(why) => {
+                let mut entry = Map::new();
+                entry.insert("key".into(), who.into());
+                entry.insert("refused".into(), why.into());
+                let _ = self.asked.record(entry);
+                return refuse(StatusCode::FORBIDDEN, id.unwrap_or_default(), -32000, why);
+            }
+        };
+        let link = self.link(&who, &worker);
         let Some(id) = id else {
             let sent = link.commands.send(Command::Tell { msg }).await;
             let status = if sent.is_ok() {
@@ -705,7 +1019,13 @@ impl Door {
             };
             return reply(status, None);
         };
-        if !present(&mut msg, &self.config.grant, Some(&self.asked), Some(&who)) {
+        // The record says who asked, how they got in and under which
+        // grant, by the identifier the worker's record has for it.
+        let mut tags = vec![("key", Value::from(who)), ("by", by.word().into())];
+        if msg.get("method").is_some_and(|m| m == "tools/call") {
+            tags.push(("grant", grant_id(&grant).into()));
+        }
+        if !present(&mut msg, &grant, Some(&self.asked), &tags) {
             return refuse(
                 StatusCode::BAD_REQUEST,
                 id,
