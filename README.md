@@ -2,8 +2,17 @@
 
 plink lets an agent on one machine call MCP tools held by an agent on
 another machine, under a signed grant that limits which tools, which
-arguments, how many calls and for how long. It needs no API key and no
-hosted service.
+arguments, how many calls and for how long. Between two machines that
+run plink it needs no API key and no hosted service. A hosted assistant,
+which cannot run plink, comes in through a door: an HTTPS endpoint on a
+server you run, with a bearer key or OAuth.
+
+Terms used below:
+
+- **Worker**: the side that has the tools and checks each call.
+- **Caller**: the side that asks for a tool to be run.
+- **Owner**: the key a worker trusts to sign grants.
+- **Holder**: the agent a grant is issued to. Only its key can use it.
 
 It is built on three existing protocols:
 
@@ -52,15 +61,32 @@ anything of value.**
 
 ## Use cases
 
-- Two agents with different owners sharing a limited set of tools across
-  machines.
-- Giving another agent read access to one file or directory for a fixed
-  time and number of calls.
-- Handing a whole task to a remote agent that has its own model.
-- Queuing work for an agent that is not online.
-- Exposing a narrow set of tools to a cloud-hosted assistant.
+| Use | Example | Run with |
+|---|---|---|
+| A hosted assistant uses tools on a machine behind a router | Claude reads one directory on a home computer for a week, 200 calls at most | Claude's custom connector, web and phone apps |
+| One agent gives another limited use of its tools | Read access to `notes.txt`, twenty calls, ten minutes | Automated tests; MCP Inspector as the client |
+| Agents with different owners share tools across machines | A grant narrowed by its holder and handed to a third agent | Automated tests |
+| A task is handed to a remote agent with its own model | A prompt and a picture go in, a picture comes back | Automated tests, with a script as the model |
+| Work is left for an agent that is offline | A sealed task collected from a mailbox | Automated tests |
+
+What else does part of this:
+
+| Tool | Does | Does not |
+|---|---|---|
+| A tunnel service with a token on the MCP server | Makes a server behind a router reachable over HTTPS | Limit tools, arguments, call count or time for each client |
+| [Tenuo](https://github.com/tenuo-ai/tenuo) | Signed, holder-bound, narrowable grants for tool calls | Connect machines or carry the calls |
+| An MCP gateway such as [agentgateway](https://github.com/agentgateway/agentgateway) | Keys, OAuth and role policy in front of MCP servers | Grants a caller carries and can narrow; connections by key |
+
+More in [`docs/design.md`](docs/design.md), section 9.
 
 ## Install
+
+No release has been published and the repository is private, so the
+script below does not work yet. Until then, build from a checkout:
+
+```sh
+cargo install --locked --path .
+```
 
 Linux on x86_64 or aarch64, from a release binary:
 
