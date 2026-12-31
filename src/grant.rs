@@ -363,7 +363,15 @@ impl Grant {
     pub fn authorize(&self, call: &Call) -> Result<(), String> {
         self.try_authorize(call)
             .map_err(|e| format!("the grant could not be checked: {e}"))?
-            .map_err(|e| refusal(e, call.tool))
+            .map_err(|e| {
+                let why = refusal(e, call.tool);
+                // A limit on types failed on content that could not be
+                // read: say what was wrong with the content.
+                match content_types(call.arguments) {
+                    Err(unreadable) if why.contains("content_type(") => unreadable,
+                    _ => why,
+                }
+            })
     }
 
     fn try_authorize(&self, call: &Call) -> Result<Result<(), error::Token>> {
@@ -393,7 +401,13 @@ impl Grant {
         if call.tool.is_some() {
             let bytes = i64::try_from(written_len(call.arguments))?;
             a = a.fact(fact("bytes", vec![bytes.into()]))?;
-            for kind in content_types(call.arguments).map_err(|e| anyhow!(e))? {
+            // Any tool may have an argument called "content". Where it
+            // does not read as content blocks it gets a type no grant
+            // can name, so a grant that limits types refuses the call
+            // and a grant that does not leaves it to the tool.
+            let kinds = content_types(call.arguments)
+                .unwrap_or_else(|_| BTreeSet::from([UNREADABLE.to_owned()]));
+            for kind in kinds {
                 a = a.fact(fact("content_type", vec![kind.as_str().into()]))?;
             }
         }
@@ -451,6 +465,10 @@ fn sniff(start: &[u8]) -> Option<&'static str> {
         _ => return None,
     })
 }
+
+/// The type given to a "content" argument that is not content blocks.
+/// It has no slash, so `--content` cannot allow it.
+const UNREADABLE: &str = "?";
 
 /// One MCP content block, as the media type it claims and its bytes.
 pub struct Block {

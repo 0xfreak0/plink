@@ -1082,6 +1082,54 @@ async fn a_grant_bounds_what_a_task_may_be_handed() {
 }
 
 #[tokio::test]
+async fn an_argument_called_content_is_the_tools_own_unless_the_grant_limits_types() {
+    let worker = Worker::new(None);
+    let caller = agent();
+    let arguments = || json!({"text": "hi", "content": "any text"});
+
+    // No limit on types: the argument goes to the tool as it is.
+    let token = worker.grant(&caller, tools(&["echo"]));
+    assert_eq!(
+        worker
+            .call(&caller, &token, "echo", arguments())
+            .await
+            .unwrap(),
+        "hi"
+    );
+    // A tool the grant does not name is refused for that reason.
+    let why = worker
+        .call(
+            &caller,
+            &token,
+            "read_file",
+            json!({"path": "notes.txt", "content": "x"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(why.contains("does not cover the tool"), "{why}");
+
+    // A limit on types cannot be met by content that is not blocks.
+    let terms = Terms {
+        content: vec![("echo".into(), vec!["text/plain".into()])],
+        ..tools(&["echo"])
+    };
+    let token = worker.grant(&caller, terms);
+    let why = worker
+        .call(&caller, &token, "echo", arguments())
+        .await
+        .unwrap_err();
+    assert!(
+        why.contains("\"content\" is a list of content blocks"),
+        "{why}"
+    );
+    let blocks = json!({"text": "hi", "content": [{"type": "text", "text": "t"}]});
+    assert_eq!(
+        worker.call(&caller, &token, "echo", blocks).await.unwrap(),
+        "hi"
+    );
+}
+
+#[tokio::test]
 async fn a_worker_can_take_smaller_requests_than_the_default() {
     let dir = TempDir::new().unwrap();
     let owner = PrivateKey::new();

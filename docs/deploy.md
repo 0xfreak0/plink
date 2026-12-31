@@ -6,9 +6,7 @@ stay on: a door, optionally a mailbox and a relay, behind one reverse
 proxy, as systemd services. The files it refers to are in
 [`deploy/`](../deploy).
 
-What has and has not been run is at the [end](#what-has-been-run). No
-step here has been carried out on a rented server or with a real
-assistant.
+What has been verified is at the [end](#verified).
 
 ## Layouts
 
@@ -167,8 +165,12 @@ must be on one machine. Two ways to arrange that:
   GRANT=$(plink grant issue --key owner.key --to <door ID> --worker <worker ID> \
       --tool task --ttl 2592000 --calls 1000 --max-bytes 4194304 --max-handoffs 0)
   echo "plink:<worker ticket or ID>#$GRANT" | ssh server \
-      sudo -u plink plink door key new claude --dir /var/lib/plink/door --grant /dev/stdin
+      "sudo -u plink sh -c 'cat | plink door key new claude --dir /var/lib/plink/door --grant /dev/stdin'"
   ```
+
+  The `cat` is needed: the `plink` user cannot open a pipe that belongs
+  to the account `ssh` logged in as. `plink door grant claude /dev/stdin`
+  in the same form replaces a label's grant and keeps its key.
 
   For an assistant that uses OAuth, `door pair gemini` in place of
   `door key new claude`. Whoever takes over the server then holds the
@@ -176,19 +178,24 @@ must be on one machine. Two ways to arrange that:
 
 ### Claude
 
-Not tried against Claude.
-
 1. `plink door add claude <worker> ... --tool ...` prints a key starting
    `plink_`.
-2. In Claude, add a custom connector with the address
-   `https://door.example.com/mcp`.
-3. Give it a request header: `Authorization: Bearer plink_...`.
-4. A connector added to your account is expected to be available in the
-   phone app as well. This has not been checked.
+2. At <https://claude.ai/customize/connectors>, select **Add**, then
+   **Add custom connector**, and enter `https://door.example.com/mcp`.
+3. Claude detects the door's OAuth and selects it. Change the sign-in
+   to **API key**, paste the key alone, and under **Send as** choose
+   **Authorization: Bearer**. Where the dialog has no **API key**, choose
+   **No sign-in** and add a request header `authorization` with the
+   value `Bearer plink_...`.
+4. The connector is then available in the web and phone apps.
+
+Claude's servers make the requests. A connector's sign-in settings
+cannot be edited; to change the key, remove the connector and add it
+again.
 
 ### Gemini
 
-Not tried against Gemini. Google documents custom apps for personal
+Not verified. Google documents custom apps for personal
 accounts in the US, aged 18 or over.
 
 1. `plink door add gemini <worker> ... --tool ... --oauth` prints a
@@ -203,7 +210,7 @@ accounts in the US, aged 18 or over.
 
 ### Muse
 
-Not tried against Muse. Meta's help page says a custom connector is made
+Not verified. Meta's help page says a custom connector is made
 by asking Muse in chat, and takes either an OAuth page or a key.
 
 1. `plink door add muse <worker> ... --tool ...` prints a key.
@@ -262,33 +269,26 @@ they reach only the door.
 
 Nothing rotates these files.
 
-## What has been run
+## Verified
 
-On one machine, by hand, once, with loopback addresses in place of a
-public one:
+With plink at `72059f1`, iroh-relay 1.7.0 and Caddy 2.11.9 on Ubuntu
+24.04 (Linux 6.8):
 
-- The commands of steps 2 to 4, 6 and 7 as written, with the processes
-  started from a shell in place of systemd.
-- `deploy/relay.toml` as written apart from the IDs, with door and worker
-  using only the relay. A key not on its list, though admitted by the
-  worker and holding a good grant, did not get through.
-- `deploy/Caddyfile` as written apart from the domain, with Caddy 2.11.9
-  and its own certificate in front of the door. A call went from `curl`
-  over TLS through Caddy, the door and the relay to the worker and back.
-- The mailbox's command line started and printed its ready line.
-- `systemd-analyze verify` accepts the four unit files. `caddy validate`
-  accepts the Caddyfile.
+- Steps 1 to 7 on a server with a public address: the door and the
+  relay behind Caddy with Let's Encrypt certificates, under the unit
+  files in `deploy/`.
+- A worker on a second server under `plink-worker.service`, and a worker
+  behind a home router, both reached only through the relay.
+- The owner's key kept off the server, with grants sent by the second
+  form of step 6.
+- Claude's custom connector with a bearer key, from the web and phone
+  apps.
+- Revoking a grant at the worker, and replacing it under the same label
+  with `plink door grant`.
 
-Not run:
+Not verified:
 
-- The unit files under systemd, the `plink` user, or the paths under
-  `/var/lib/plink`.
-- Any rented server, public address, domain or certificate a browser
-  trusts.
-- The relay behind the proxy. plink trusts only public certificate
-  authorities for a relay's address, so this cannot be rehearsed with a
-  private certificate.
-- A worker behind a real router.
-- The second form of step 6 over `ssh`. It was run with the pipe and
-  without the `ssh`.
-- Claude, Gemini or Muse.
+- Gemini, Muse, or any assistant signing in by OAuth.
+- The mailbox's unit.
+- A model as a worker's brain.
+- Any proxy other than Caddy.
