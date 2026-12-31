@@ -56,7 +56,10 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
+      # GitHub does not store attestations for a private repository owned
+      # by a user, and fails the step.
       - uses: actions/attest-build-provenance@v4
+        if: ${{ !github.event.repository.private }}
         with:
           subject-path: plink-*.tar.gz
       - name: Create the release
