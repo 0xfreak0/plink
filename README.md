@@ -38,7 +38,7 @@ anything of value.**
 - **Mailbox.** Sealed letters let a caller leave a task for a worker that
   is offline and collect the answer later.
 - **HTTP door.** An MCP-over-HTTP endpoint for hosted assistants that
-  cannot run plink.
+  cannot run plink, authenticated by bearer key or OAuth.
 - **Transport options.** Direct, self-hosted relay, relay-only, mDNS on
   the LAN, or n0's public relays.
 - **Post-quantum key exchange.** Every connection requires X25519MLKEM768.
@@ -202,35 +202,45 @@ TLS-terminating reverse proxy in front of it, for example
 the assistant the address `https://door.example.com/mcp` and the bearer
 key. `plink door key remove muse` blocks that key from the next request.
 
-### An assistant that wants OAuth
+### OAuth
 
-Some assistants will not take a pasted key and sign in with OAuth
-instead. Tell the door its public address and it serves that too:
+For assistants that require OAuth and do not accept a bearer key, give
+the door its public address. It then serves OAuth alongside bearer keys:
 
 ```sh
 ./plink door run <ticket> --dir door --grant door.grant \
     --public-url https://door.example.com
 ```
 
-Give the assistant only the address `https://door.example.com/mcp`. It
-registers itself and sends your browser to the door's page. Then, on the
-machine the door runs on:
+Pairing an assistant:
 
-```sh
-./plink door pair gemini --dir door        # prints a code: works once, for ten minutes
-```
+1. Give the assistant the address `https://door.example.com/mcp` and no
+   key. It registers itself as a client and opens the door's
+   authorization page in your browser.
+2. On the machine the door runs on, create a pairing code:
 
-Type the code into the page. `plink door unpair gemini` shuts that
-assistant out from its next request; `plink door paired` lists who is in.
+   ```sh
+   ./plink door pair gemini --dir door     # prints a code: single use, valid ten minutes
+   ```
 
-There are no accounts: the pairing code is the whole of the owner's
-yes. Anyone can register a client and open the page, and without a code
-gets nothing. Check the address the page says it will send you back to
-before typing a code: it is the one thing on the page a stranger cannot
-choose freely and still receive your yes.
+3. Check the redirect address shown on the page, then enter the code.
 
-What each assistant is documented to accept, read on 2026-12-23. None of
-it has been tried against the real service:
+| Command | Effect |
+|---|---|
+| `plink door pair <name>` | Prints a pairing code |
+| `plink door paired` | Lists paired assistants |
+| `plink door unpair <name>` | Blocks that assistant from its next request |
+
+The door has no user accounts. The pairing code is the only owner
+approval. Client registration and the authorization page are open to
+anyone; a client gets no access until a valid code is entered.
+
+The redirect address on the page is where the authorization is sent. A
+client registered by someone else shows an address that person controls,
+so confirm it belongs to your assistant before entering a code.
+
+Documented support per assistant, as read on 2026-12-23. None of it has
+been tested against the real services:
 
 | Assistant | Bearer key | OAuth | Other conditions |
 |---|---|---|---|
@@ -243,8 +253,9 @@ Security differences from two agents that both run plink:
 - The assistant's operator and your proxy see everything sent and
   received.
 - The bearer key is a shared secret. Anyone who learns it can use the door
-  until you remove it. An OAuth access token is the same kind of secret,
-  but lasts an hour and is renewed by a refresh token that works once.
+  until you remove it.
+- An OAuth access token is also a shared secret. It lasts one hour and is
+  renewed with a single-use refresh token.
 
 Keep the door's grant narrow.
 
@@ -286,16 +297,18 @@ Testing:
 
 Door:
 
-- OAuth is the authorization code grant with PKCE, dynamic client
-  registration and refresh, for clients that run on a server. Not served:
-  Client ID Metadata Documents (which the MCP spec now prefers to dynamic
-  registration), a client ID and secret set up by hand, revocation and
-  introspection endpoints, clients that run in a browser page.
-- Authorization codes are held in memory: a sign-in under way when the
-  door restarts starts over. Tokens survive a restart.
-- A wrong pairing code is not counted or slowed. A code is 80 random
-  bits and lasts ten minutes.
-- Every key and every paired assistant acts under the door's one grant.
+- OAuth support: authorization code grant with PKCE, dynamic client
+  registration and refresh tokens, for clients that run on a server.
+- OAuth features not supported: Client ID Metadata Documents (which the
+  MCP spec now prefers to dynamic registration), a manually configured
+  client ID and secret, revocation and introspection endpoints, clients
+  that run in a browser page.
+- Authorization codes are held in memory. A sign-in in progress when the
+  door restarts must be started again. Tokens survive a restart.
+- Wrong pairing codes are not counted or rate-limited. A code is 80
+  random bits and lasts ten minutes.
+- Every bearer key and every paired assistant acts under the door's one
+  grant.
 - A request gets one JSON answer. Progress notices from a tool are
   dropped.
 - Wrong keys are not counted or rate-limited.
