@@ -443,7 +443,7 @@ building, and it is a narrower case than the earlier note made.
 
 ## 10. What is built
 
-One binary, about 7,100 lines, and 4,100 of tests.
+One binary, about 7,200 lines, and 4,300 of tests.
 
 1. `serve` and `connect` over iroh 1.7 with post-quantum required, no
    n0 lookup unless asked for, a relay given by address, an allow-list
@@ -486,6 +486,12 @@ One binary, about 7,100 lines, and 4,100 of tests.
     the same authority; a label's invite names its worker, so one door
     serves several. Both records carry the grant's identifier. A source
     the door has never let in is made to wait after wrong credentials.
+12. For one owner: `door add` signs an assistant a grant with narrow
+    defaults and lets it in, `door remove` shuts it out, and
+    `docs/deploy.md` with `deploy/` sets up a door, a mailbox and a
+    relay behind one proxy as systemd services. There is no `plink
+    setup`: the steps differ by machine and by who holds the owner's
+    key, and a command that guessed would hide that choice.
 
 How far each has been run:
 
@@ -511,6 +517,13 @@ How far each has been run:
 - Files with a task: by automated tests, over iroh between processes
   on one machine, with a shell script standing in for a model that
   makes pictures. No model that makes pictures has been tried.
+- The one-owner setup: rehearsed once by hand on one machine, with
+  loopback addresses, a relay from `deploy/relay.toml`, and Caddy with
+  its own certificate in front of the door. A key not on the relay's
+  list did not get through it. The unit files pass `systemd-analyze
+  verify` and have not run under systemd. The relay has not been
+  behind the proxy: plink trusts only public certificate authorities
+  for a relay, so that needs a real domain.
 - Grants per label and waiting after wrong keys: by automated tests on
   loopback, one of them through the command line and over iroh, with
   the owner revoking one assistant's grant at the worker. The waiting

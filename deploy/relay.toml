@@ -1,0 +1,15 @@
+# /etc/plink/relay.toml, for iroh-relay 1.7.
+# Plain HTTP on loopback: the proxy in front terminates TLS.
+enable_relay = true
+http_bind_addr = "127.0.0.1:3340"
+# Finding one's own address over QUIC needs a certificate of the relay's
+# own, which this layout does not have.
+enable_quic_addr_discovery = false
+enable_metrics = false
+
+# Only your own agents may use the relay. List every worker's, caller's
+# and door's ID (`plink id --dir DIR`).
+[access]
+allowlist = [
+    "REPLACE_WITH_AN_ENDPOINT_ID",
+]

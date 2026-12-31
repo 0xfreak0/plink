@@ -163,6 +163,37 @@ enum DoorCommand {
         #[command(flatten)]
         home: Home,
     },
+    /// Let one assistant in, in one step: sign it a grant of its own on
+    /// one worker, keep that under LABEL, and print its bearer key or,
+    /// with --oauth, a pairing code. Needs the owner's key, so run it
+    /// where that is. Name each tool with --tool. Unless told otherwise
+    /// the grant lasts 30 days, allows 1000 calls of at most 4 MB each,
+    /// and cannot be handed on.
+    Add {
+        label: String,
+        /// The worker: its ticket, or its endpoint ID when a relay or
+        /// lookup can find it. The grant is for this worker alone.
+        #[arg(value_name = "WORKER")]
+        at: String,
+        #[command(flatten)]
+        home: Home,
+        /// The owner's key file.
+        #[arg(long)]
+        owner_key: PathBuf,
+        /// For an assistant that signs in with OAuth: print a pairing
+        /// code in place of a bearer key.
+        #[arg(long)]
+        oauth: bool,
+        #[command(flatten)]
+        limits: Limits,
+    },
+    /// Shut one assistant out, in one step: its key, what it got by
+    /// pairing, and its grant. It is refused from its next request.
+    Remove {
+        label: String,
+        #[command(flatten)]
+        home: Home,
+    },
 }
 
 #[derive(Subcommand)]
@@ -794,6 +825,55 @@ async fn door_command(command: DoorCommand) -> Result<()> {
             }
             return Ok(());
         }
+        DoorCommand::Add {
+            label,
+            at: worker,
+            home,
+            owner_key: key,
+            oauth,
+            limits,
+        } => {
+            anyhow::ensure!(!limits.tool.is_empty(), "name at least one --tool");
+            anyhow::ensure!(
+                limits.worker.is_none(),
+                "the grant is for the worker named after the label"
+            );
+            let mut terms = limits.terms()?;
+            terms.worker = Some(net::target(&worker, &Reach::default())?.id.to_string());
+            let month = Duration::from_secs(30 * 24 * 3600);
+            terms.expires.get_or_insert(SystemTime::now() + month);
+            terms.calls.get_or_insert(1000);
+            terms.max_bytes.get_or_insert(4 << 20);
+            terms.max_handoffs.get_or_insert(0);
+            let door = net::secret_key(&home.dir)?.public().to_string();
+            let token = grant::issue(&owner_key(&key)?, &holder(&door)?, &terms)?;
+            let invite = format!("plink:{worker}#{token}");
+            // The key before the grant: a label that already has a key
+            // is refused, and keeps the grant it had.
+            let secret = if oauth {
+                None
+            } else {
+                Some(door::new_key(&home.dir, &label)?)
+            };
+            door::set_grant(&home.dir, &label, &invite, &door)?;
+            let secret = match secret {
+                Some(key) => key,
+                None => plink::oauth::pair(&home.dir, &label)?,
+            };
+            let id = grant::ids(&token)?.pop().unwrap_or_default();
+            eprintln!("plink: {label} acts under grant {id}");
+            println!("{secret}");
+            return Ok(());
+        }
+        DoorCommand::Remove { label, home } => {
+            if let Some(id) = door::remove(&home.dir, &label)? {
+                eprintln!(
+                    "plink: {label} is out. To cancel its grant at the worker too: \
+                     plink grant revoke {id} --dir <worker dir>"
+                );
+            }
+            return Ok(());
+        }
         DoorCommand::List { home } => {
             for agent in door::agents(&home.dir)? {
                 let way = match (agent.key, agent.paired) {
@@ -818,13 +898,15 @@ async fn door_command(command: DoorCommand) -> Result<()> {
             // Checked before the key is made and kept after, so that a
             // refused grant leaves no key, and a label that already has
             // a key keeps the grant it had.
-            if let Some(file) = &grant {
-                let door = net::secret_key(&home.dir)?.public().to_string();
-                door::check_grant(&read_grant(file)?, &door)?;
+            // The file is read once, so that it can be a pipe.
+            let door = net::secret_key(&home.dir)?.public().to_string();
+            let text = grant.as_deref().map(read_grant).transpose()?;
+            if let Some(text) = &text {
+                door::check_grant(text, &door)?;
             }
             let key = door::new_key(&home.dir, &label)?;
-            if let Some(file) = grant {
-                door_grant(&home.dir, &label, &file)?;
+            if let Some(text) = &text {
+                door::set_grant(&home.dir, &label, text, &door)?;
             }
             println!("{key}");
             return Ok(());
