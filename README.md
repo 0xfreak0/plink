@@ -33,6 +33,9 @@ anything of value.**
   reason.
 - **Any MCP server as a worker.** `plink serve` wraps a stdio MCP server.
   `plink connect` is a stdio MCP server to the client.
+- **One-command sharing.** `plink share` serves, admits one agent, signs
+  its grant and prints an invite. `plink connect --print-config` prints
+  the entry for an MCP client.
 - **Task delegation.** A worker can run a model of its own on a caller's
   task, with the model's tool calls held to the caller's grant. A task can
   carry files in and return files.
@@ -56,45 +59,149 @@ anything of value.**
 - Queuing work for an agent that is not online.
 - Exposing a narrow set of tools to a cloud-hosted assistant.
 
-## Quick start
+## Install
+
+Linux on x86_64 or aarch64, from a release binary:
 
 ```sh
-cargo build --release && cd target/release
-
-OWNER=$(./plink grant keygen --out owner.key)   # the key that authorises callers
-CALLER=$(./plink id --dir caller)               # the calling agent's key
-
-# The worker: any MCP server behind the gate. Here, the built-in sample.
-mkdir shared && echo "field notes" > shared/notes.txt
-./plink serve --dir worker --trust $OWNER --allow $CALLER \
-    -- ./plink toolbox --files shared
-# {"id":"<worker id>","ready":true,"ticket":"<ticket>"}
-
-# The caller may echo, and read one file, twenty times, for ten minutes.
-./plink grant issue --key owner.key --to $CALLER --worker <worker id> \
-    --tool echo --tool read_file --arg read_file:path=notes.txt \
-    --calls 20 --ttl 600 > caller.grant
-
-echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"notes.txt"}}}' |
-    ./plink connect <ticket> --dir caller --grant caller.grant
+curl -fsSL https://raw.githubusercontent.com/0xfreak0/plink/main/install.sh | sh
 ```
 
-To use it from an MCP client, configure
-`plink connect <ticket> --dir caller --grant caller.grant` as the server
-command.
+The script checks the download against its SHA-256 and installs to
+`~/.local/bin`. `PLINK_INSTALL_DIR` changes the directory and
+`PLINK_VERSION` picks a release tag. On any other system it builds from
+source with cargo.
 
-Grant commands:
+From source, with Rust 1.91 or later:
+
+```sh
+cargo install --locked --git https://github.com/0xfreak0/plink
+```
+
+Linux is the tested platform. macOS builds are not tested by hand, and
+Windows is not supported.
+
+## Quick start
+
+Machine A has the tools. Machine B has the agent that will call them.
+
+1. On B, print the agent's endpoint ID:
+
+   ```sh
+   plink id
+   ```
+
+2. On A, share tools with that ID. Everything after `--` is the command of
+   any stdio MCP server; `plink toolbox` is a built-in sample.
+
+   ```sh
+   mkdir shared && echo "field notes" > shared/notes.txt
+   plink share --to <ID> \
+       --tool echo --tool read_file --arg read_file:path=notes.txt \
+       --calls 20 --ttl 10m \
+       -- plink toolbox --files shared
+   ```
+
+   This allows B to echo and to read `notes.txt`, twenty times, for ten
+   minutes. It prints an invite, a single line starting with `plink:`, and
+   keeps serving until stopped.
+
+3. On B, connect with the invite. `plink connect` is a stdio MCP server:
+
+   ```sh
+   echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"notes.txt"}}}' |
+       plink connect '<INVITE>'
+   ```
+
+By default the two machines must reach each other directly, for example
+on the same network. See [Reaching a worker](#reaching-a-worker) for
+relays.
+
+To try it on one machine without typing any of this, run
+`scripts/demo.sh` from a checkout. It makes one allowed and one refused
+call over loopback.
+
+### Use it from an MCP client
+
+```sh
+plink connect '<INVITE>' --print-config notes
+```
+
+prints an entry to paste into the client's configuration, with absolute
+paths:
+
+```json
+{
+  "mcpServers": {
+    "notes": {
+      "command": "/home/you/.local/bin/plink",
+      "args": ["connect", "plink:...", "--dir", "/home/you/.local/state/plink"]
+    }
+  }
+}
+```
+
+The grant inside an invite expires when its `--ttl` runs out. Give a grant
+meant for a client's configuration a longer `--ttl`, and a `--calls`
+budget if you want one.
+
+### What `plink share` does
+
+`plink share` runs these steps, which can also be run one at a time:
+
+| Step | Command |
+|---|---|
+| Make an owner key, once. It signs grants | `plink grant keygen --out owner.key` |
+| Serve, honouring that owner's grants | `plink serve --trust <PUBLIC_KEY> -- <server command>` |
+| Let the agent connect | `plink allow <ID>` |
+| Sign the agent a grant | `plink grant issue --key owner.key --to <ID> --worker <WORKER_ID> --tool ... > caller.grant` |
+| Join the worker's ticket and the grant into an invite | `plink invite <TICKET> --grant caller.grant` |
+
+`plink serve` prints one JSON line with the worker's ID and ticket when it
+is ready. `plink share` adds the invite to that line. A caller can also be
+given the ticket and the grant file separately:
+`plink connect <TICKET> --grant caller.grant`.
+
+`plink share` keeps its owner key in the worker's directory, as
+`owner.key`. A later `plink serve` in that directory honours it without
+`--trust`. A restarted worker listens on the same port, so invites given
+out earlier keep working while their grants are valid.
+
+### Grants
 
 | Command | Effect |
 |---|---|
 | `plink grant inspect --grant caller.grant` | Shows the grant's rules and the identifier of each block |
-| `plink grant revoke <identifier> --dir worker` | The worker refuses the grant from the next call |
+| `plink grant revoke <identifier>` | On the worker: refuses the grant from the next call |
 | `plink grant narrow`, `plink grant handoff` | Take the same limits as `issue` |
+| `plink grant pubkey --key owner.key` | Prints an owner key's public key again |
+
+Times (`--ttl`, `--timeout`, `--brain-timeout`, `--letters-every`) take
+seconds or a unit: `90`, `90s`, `10m`, `12h`, `7d`.
+
+### Where state is kept
+
+An agent's key, records and lists are kept in one directory:
+`$PLINK_DIR`, or `--dir`, or `~/.local/state/plink`
+(`$XDG_STATE_HOME/plink` if that is set). The directory is the agent's
+identity. To run two agents on one machine, such as a worker and a door,
+give each its own `--dir`.
+
+| File | Contents |
+|---|---|
+| `key` | The agent's secret key. Its public half is the endpoint ID |
+| `owner.key` | The owner key `plink share` signs grants with |
+| `allow` | Endpoint IDs that may connect, one per line |
+| `revoked` | Revoked block identifiers |
+| `spent.json` | Calls spent from each grant's budget |
+| `audit.jsonl` | A worker's record of every call it allowed or refused |
+| `asked.jsonl` | A caller's record of what it asked |
+| `port` | The port a worker last listened on |
 
 ## A worker with its own model
 
 ```sh
-./plink serve ... --brain 'my-agent --mcp "plink attach $PLINK_MCP_SOCKET"' -- ...
+plink serve ... --brain 'my-agent --mcp "plink attach $PLINK_MCP_SOCKET"' -- ...
 ```
 
 `--brain` adds a `task` tool. A caller whose grant covers `task` can send
@@ -128,7 +235,7 @@ Flags that widen the sandbox:
 | `--brain-unsandboxed` | Runs the command with no confinement and your full file access |
 
 ```sh
-./plink serve ... --brain 'gemini -p' \
+plink serve ... --brain 'gemini -p' \
     --brain-env GEMINI_API_KEY \
     --brain-read ~/.config/my-agent \
     --brain-write ~/pictures/out -- ...
@@ -156,7 +263,7 @@ earlier conversation.
 A grant can limit what a call carries:
 
 ```sh
-./plink grant issue ... --tool task --calls 20 \
+plink grant issue ... --tool task --calls 20 \
     --max-bytes 5000000 \
     --content task:text/plain,image/png,image/jpeg
 ```
@@ -175,19 +282,20 @@ A mailbox stores sealed letters. It is an MCP server, so it runs behind a
 gate and its tools are granted like any others:
 
 ```sh
-KEEPER=$(./plink grant keygen --out keeper.key)
-./plink serve --dir mailbox --trust $KEEPER --allow-any \
-    -- ./plink mailbox --store letters
-./plink grant issue --key keeper.key --to <agent id> --worker <mailbox id> \
+KEEPER=$(plink grant keygen --out keeper.key)
+plink serve --dir mailbox --trust $KEEPER --allow-any \
+    -- plink mailbox --store letters
+plink grant issue --key keeper.key --to <agent id> --worker <mailbox id> \
     --tool publish --tool lookup --tool post --tool collect --tool discard \
     > agent-mailbox.grant        # one for each agent; add --calls N to cap usage
 ```
 
 A worker given a mailbox runs each task it finds there once, under the
-grant the letter carries, and replies by letter:
+grant the letter carries, and replies by letter. It leaves letters that
+are not tasks in the mailbox:
 
 ```sh
-./plink serve ... --letters <mailbox ticket> --letters-grant worker-mailbox.grant -- ...
+plink serve ... --letters <mailbox ticket> --letters-grant worker-mailbox.grant -- ...
 ```
 
 A caller posts a task and collects the answer later. Caller and worker
@@ -195,9 +303,9 @@ never connect to each other:
 
 ```sh
 M="--mailbox <mailbox ticket> --mailbox-grant caller-mailbox.grant --dir caller"
-./plink letter publish $M
-./plink letter task $M --to <worker id> --grant caller.grant echo '{"text":"hi"}'
-./plink letter collect $M
+plink letter publish $M
+plink letter task $M --to <worker id> --grant caller.grant echo '{"text":"hi"}'
+plink letter collect $M
 ```
 
 The mailbox sees sender, recipient, time and size. It cannot read a letter
@@ -213,10 +321,10 @@ online. The worker treats the door as an ordinary caller with its own key
 and grant.
 
 ```sh
-./plink id --dir door                      # the door's ID: have the worker --allow it,
+plink id --dir door                      # the door's ID: have the worker --allow it,
                                            # and issue a grant --to it, as for any caller
-./plink door key new muse --dir door       # prints a bearer key, once
-./plink door run <ticket> --dir door --grant door.grant
+plink door key new muse --dir door       # prints a bearer key, once
+plink door run <ticket> --dir door --grant door.grant
 # {"id":"<door id>","listen":"127.0.0.1:8787","path":"/mcp","ready":true}
 ```
 
@@ -224,7 +332,8 @@ The door speaks plain HTTP and binds to loopback only. Put a
 TLS-terminating reverse proxy in front of it, for example
 `caddy reverse-proxy --from door.example.com --to 127.0.0.1:8787`. Give
 the assistant the address `https://door.example.com/mcp` and the bearer
-key. `plink door key remove muse` blocks that key from the next request.
+key. `plink door key remove muse --dir door` blocks that key from the next
+request.
 
 ### OAuth
 
@@ -232,7 +341,7 @@ For assistants that require OAuth and do not accept a bearer key, give
 the door its public address. It then serves OAuth alongside bearer keys:
 
 ```sh
-./plink door run <ticket> --dir door --grant door.grant \
+plink door run <ticket> --dir door --grant door.grant \
     --public-url https://door.example.com
 ```
 
@@ -244,16 +353,19 @@ Pairing an assistant:
 2. On the machine the door runs on, create a pairing code:
 
    ```sh
-   ./plink door pair gemini --dir door     # prints a code: single use, valid ten minutes
+   plink door pair gemini --dir door     # prints a code: single use, valid ten minutes
    ```
 
 3. Check the redirect address shown on the page, then enter the code.
 
 | Command | Effect |
 |---|---|
-| `plink door pair <name>` | Prints a pairing code |
-| `plink door paired` | Lists paired assistants |
-| `plink door unpair <name>` | Blocks that assistant from its next request |
+| `plink door pair <name> --dir door` | Prints a pairing code |
+| `plink door paired --dir door` | Lists paired assistants |
+| `plink door unpair <name> --dir door` | Blocks that assistant from its next request |
+
+These commands refuse a directory that holds no door, so a mistyped
+`--dir` cannot print a code the running door would never accept.
 
 The door has no user accounts. The pairing code is the only owner
 approval. Client registration and the authorization page are open to
@@ -337,6 +449,16 @@ Door:
   dropped.
 - Wrong keys are not counted or rate-limited.
 - One door leads to one worker.
+- Client registration is open, limited to 20 a minute and 64 clients in
+  all. Someone who keeps registering can stop new clients from
+  registering for as long as they continue. Clients already registered or
+  paired are not affected.
+- A refresh token used twice ends that sign-in. A client that retries a
+  refresh after a lost answer has to sign in again.
+- A bearer key and a pairing with the same label are separate. Removing
+  one leaves the other working.
+- The approval page has not been tried in a browser. The tests post the
+  form the way a browser is specified to.
 
 Letters:
 
@@ -346,6 +468,18 @@ Letters:
 - A task by letter is one tool call. The call and its answer must each fit
   in a letter (8 MB sealed, so a file of about 3 MB), and a mailbox holds
   at most 24 MB for one agent.
+- Mailbox quotas: one sender may have 100 letters or about 32 MB waiting
+  in the whole mailbox, and about 8 MB waiting for one recipient. The
+  store holds at most 1 GiB and 50,000 cards. The quotas are per identity,
+  so under `--allow-any` many invented identities can still fill the
+  mailbox and keep others out until letters expire after seven days.
+- Posting needs the recipient's card. A card expires 90 days after it was
+  last published. Cards published by an earlier build
+  carry no date and are refused: publish again.
+- A sender learns of a replaced letter key only if it has seen the newer
+  card. A first-time sender can be handed an old, validly signed card.
+- A task from a sender that has published no card is discarded without
+  being run, because its answer could not be delivered.
 
 Grants and gate:
 
@@ -356,12 +490,37 @@ Grants and gate:
   - the network: the process can connect anywhere, so a model following
     injected instructions can send out anything it can read (its API key,
     the caller's attachments, anything named with `--brain-read`);
+  - Unix sockets, on kernels older than Linux 7.1: the model can connect
+    to any socket your file permissions allow, such as the session bus,
+    an ssh-agent or Docker's socket, and through some of those run
+    commands outside the sandbox. Before Linux 6.12 it can also use
+    abstract sockets. `plink serve` prints a warning at start when this
+    applies;
   - memory, processor time, the number of processes, or how much it
     writes to its own directory. Only the task's time limit applies;
   - signals to other processes of the same user, before Linux 6.12.
+- A confined model's processes cannot leave its process group and are
+  killed when the task ends. With `--brain-unsandboxed`, a process that
+  calls `setsid` can outlive the task.
+- If the worker is killed with SIGKILL, the model's own process is killed
+  with it, but processes the model started may keep running and the
+  task's directory in `/tmp` stays. Ctrl-C and SIGTERM clean up.
 - The confinement was tested with adversarial shell scripts on one kernel
   (7.3). No real agent program has been run inside it. One may need extra
-  paths named before it can start.
+  paths named before it can start. The warning for older kernels and the
+  refusal of x32 system calls have not been exercised on a kernel where
+  they apply.
+- The model's standard error goes to the worker's log, a bounded amount
+  per task, with control characters removed.
+- Time limits that are not flags: the server behind the gate has ten
+  minutes to answer a call and is restarted if it does not; a conversation
+  with nothing under way is closed after an hour, and after five minutes
+  if no request of it was ever allowed.
+- A worker holds at most 256 conversations, 16 for one caller.
+- A grant holds at most 16 budgets and 32 blocks, and is at most 32 kB.
+- A budget declared by a later block of a grant is counted under that
+  block. A ledger written by an earlier build counts such budgets from zero
+  once.
 - A prefix limit compares text. The tool behind the gate must still
   resolve the path it opens; the sample toolbox does.
 - Expiry reads the worker's clock.
@@ -376,21 +535,39 @@ Sizes and platform:
   go either way as Base64 text. Each is held whole in memory. Nothing
   streams, and an interrupted transfer cannot be resumed.
 - A request is read whole before its grant is checked. A caller allowed to
-  connect can therefore make a worker hold `--max-request-mb` of memory
-  per conversation, regardless of its grant. Lower the limit on a worker
-  that uses `--allow-any`.
+  connect can therefore make a worker hold about three times
+  `--max-request-mb` of memory per conversation, regardless of its grant.
+  Lower the limit on a worker that uses `--allow-any`.
+- `plink connect` and a worker's own calls to a mailbox use fixed limits,
+  16 MB for a request and 32 MB for an answer, whatever the far side is
+  configured to accept.
 - In the record, a string over 4 kB is stored as its length and SHA-256
-  only.
+  only, and arguments over 64 kB as a digest. A refused call from a peer
+  with no grant is recorded by tool name and digest, at most 60 a minute.
+  A grant holder's refused calls are recorded with their arguments, and
+  `spent.json` is never pruned, so a holder with an unlimited grant can
+  grow both files.
+- When the server behind the gate sends an answer over `--max-result-mb`,
+  or one that is not UTF-8, every request waiting in that conversation
+  fails, because the answer cannot be matched to one.
 - Files to and from a worker's model have been tested only with shell
   scripts in place of the model.
-- The server behind the gate is started once per conversation.
-- Unix only.
+- The server behind the gate is started once per conversation, when the
+  first request of that conversation is allowed.
+- Linux is the tested platform. Other Unix systems are expected to build;
+  the model's sandbox exists on Linux only. Windows is not supported.
+- `chrono`, a dependency of the OAuth library, is unmaintained
+  (RUSTSEC-2026-0543). No vulnerability is known in it.
 
 ## Tests
 
 ```sh
 cargo test
+scripts/demo.sh        # one allowed and one refused call, over loopback
 ```
+
+CI runs both, with `cargo fmt --check`, `cargo clippy`, `cargo deny` and
+`shellcheck`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 | File | Covers |
 |---|---|

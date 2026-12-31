@@ -28,11 +28,22 @@ use serde_json::{Value, json};
 
 /// MCP between agents, every call checked against a grant.
 #[derive(Parser)]
-#[command(version)]
+#[command(version, after_help = EXAMPLE)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
 }
+
+const EXAMPLE: &str = "\
+Share tools with an agent on another machine:
+
+  there:  plink id                                  prints its endpoint ID
+  here:   plink share --to <ID> --tool echo -- plink toolbox
+                                                    prints an invite
+  there:  plink connect <INVITE>                    a stdio MCP server
+          plink connect <INVITE> --print-config     an entry for an MCP client
+
+State is kept in $PLINK_DIR, or --dir, or ~/.local/state/plink.";
 
 #[derive(Subcommand)]
 enum Command {
@@ -41,8 +52,21 @@ enum Command {
         #[command(flatten)]
         home: Home,
     },
+    /// Share tools with one agent in a single step: be a worker, let the
+    /// agent connect, sign it a grant for the tools named, and print an
+    /// invite to give it.
+    Share(Box<Share>),
     /// Be a worker: put an MCP server behind the gate.
     Serve(Serve),
+    /// On a worker: let an agent connect, by endpoint ID. A running worker
+    /// lets it in from its next connection. A grant is still needed for
+    /// every request.
+    Allow {
+        /// The agent's endpoint ID, as `plink id` prints it.
+        id: String,
+        #[command(flatten)]
+        home: Home,
+    },
     /// Be a caller: a stdio MCP server that leads to a worker.
     Connect(Connect),
     /// Make, narrow, hand on, read and revoke grants.
@@ -50,7 +74,10 @@ enum Command {
     Grant(GrantCommand),
     /// Join standard input and output to a task's socket. For a worker's
     /// model, as its MCP server: `plink attach "$PLINK_MCP_SOCKET"`.
-    Attach { socket: PathBuf },
+    Attach {
+        /// The socket named by PLINK_MCP_SOCKET.
+        socket: PathBuf,
+    },
     /// A sample MCP server with `echo` and, given a directory, `read_file`.
     Toolbox {
         /// The directory `read_file` serves.
@@ -60,7 +87,7 @@ enum Command {
     /// An MCP server that holds sealed letters for agents that are away.
     /// Put it behind `plink serve --allow-any`.
     Mailbox {
-        /// Where the letters and cards are kept.
+        /// Where the letters and cards are kept. Made if it is not there.
         #[arg(long)]
         store: PathBuf,
     },
@@ -72,15 +99,18 @@ enum Command {
     Door(DoorCommand),
     /// Join a worker's ticket and a grant into one line to give a caller.
     Invite {
+        /// The worker's ticket, or its endpoint ID when a relay or lookup
+        /// can find it.
         ticket: String,
+        /// The caller's grant, as a file.
         #[arg(long)]
         grant: PathBuf,
     },
     /// List the plink workers announcing themselves on the local network.
     /// Being found is not being trusted.
     Nearby {
-        /// How long to listen.
-        #[arg(long, default_value_t = 3)]
+        /// How long to listen: seconds, or 10s, 2m.
+        #[arg(long, default_value = "3", value_parser = seconds)]
         seconds: u64,
     },
 }
@@ -108,8 +138,8 @@ enum DoorCommand {
         /// comes from a web page is refused.
         #[arg(long)]
         allow_origin: Vec<String>,
-        /// Seconds one request may take.
-        #[arg(long, default_value_t = 600)]
+        /// How long one request may take: seconds, or 90s, 10m, 2h.
+        #[arg(long, default_value = "600", value_parser = seconds)]
         timeout: u64,
         /// Where the outside world reaches the door, as the proxy in
         /// front of it is addressed: https://door.example.com. With it
@@ -124,6 +154,7 @@ enum DoorCommand {
     /// door's page when the assistant sends you there. It works once,
     /// for ten minutes.
     Pair {
+        /// A name of your choosing for the assistant.
         label: String,
         #[command(flatten)]
         home: Home,
@@ -131,6 +162,7 @@ enum DoorCommand {
     /// Take away everything an assistant got by pairing under this label.
     /// It is refused from the next request on.
     Unpair {
+        /// The name given to `door pair`.
         label: String,
         #[command(flatten)]
         home: Home,
@@ -146,6 +178,7 @@ enum DoorCommand {
 enum DoorKeyCommand {
     /// Make a key and print it, once. Give it to the assistant.
     New {
+        /// A name of your choosing for the assistant.
         label: String,
         #[command(flatten)]
         home: Home,
@@ -157,6 +190,7 @@ enum DoorKeyCommand {
     },
     /// Remove a key. It is refused from the next request on.
     Remove {
+        /// The name given to `door key new`.
         label: String,
         #[command(flatten)]
         home: Home,
@@ -195,6 +229,7 @@ enum LetterCommand {
         /// The grant for the task, as a file.
         #[arg(long)]
         grant: PathBuf,
+        /// The tool to call.
         tool: String,
         /// The tool's arguments, as JSON.
         #[arg(default_value = "{}")]
@@ -204,8 +239,10 @@ enum LetterCommand {
     Send {
         #[command(flatten)]
         post: Post,
+        /// The endpoint ID of the agent to write to.
         #[arg(long)]
         to: String,
+        /// The text of the letter.
         text: String,
     },
     /// Collect your letters, one JSON object per line, and remove them
@@ -218,9 +255,53 @@ enum LetterCommand {
 
 #[derive(Args)]
 struct Home {
-    /// Where this agent keeps its key and records.
-    #[arg(long, env = "PLINK_DIR", default_value = ".plink")]
+    /// Where this agent keeps its key and records. Without it, a directory
+    /// of your own: $XDG_STATE_HOME/plink, or ~/.local/state/plink.
+    #[arg(long, env = "PLINK_DIR", default_value_os_t = default_dir())]
     dir: PathBuf,
+}
+
+/// The same directory wherever a command is run from, so that an agent
+/// keeps one identity. An MCP client starts `plink connect` in a working
+/// directory of its own choosing.
+fn default_dir() -> PathBuf {
+    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    match (var("XDG_STATE_HOME"), var("HOME")) {
+        (Some(state), _) => PathBuf::from(state).join("plink"),
+        (None, Some(home)) => PathBuf::from(home).join(".local/state/plink"),
+        (None, None) => PathBuf::from(".plink"),
+    }
+}
+
+/// A length of time in seconds, written as a number of seconds or with a
+/// unit: 90, 90s, 10m, 12h, 7d. Never nought.
+fn seconds(text: &str) -> Result<u64, String> {
+    let split = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let each = match unit {
+        "" | "s" => Some(1),
+        "m" => Some(60),
+        "h" => Some(3600),
+        "d" => Some(86400),
+        _ => None,
+    };
+    number
+        .parse::<u64>()
+        .ok()
+        .zip(each)
+        .and_then(|(n, each)| n.checked_mul(each))
+        .filter(|s| *s > 0)
+        .ok_or_else(|| format!("{text:?} is not a length of time: write 90, 90s, 10m, 12h or 7d"))
+}
+
+/// A size in megabytes, as bytes.
+fn megabytes(text: &str) -> Result<usize, String> {
+    match text.parse::<usize>() {
+        Ok(mb) if (1..=4096).contains(&mb) => Ok(mb << 20),
+        _ => Err(format!("{text:?} is not a size from 1 to 4096 megabytes")),
+    }
 }
 
 #[derive(Args)]
@@ -235,7 +316,7 @@ struct ReachArgs {
     #[arg(long)]
     n0: bool,
     /// The address to bind, in place of every interface.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "relay_only")]
     bind: Option<SocketAddr>,
     /// Use mDNS on the local network: a worker announces itself to
     /// everyone there, and a caller can dial an endpoint ID it knows.
@@ -243,13 +324,13 @@ struct ReachArgs {
     lan: bool,
     /// The largest answer to take, in megabytes. An answer may carry a
     /// file, such as an image; one over the limit ends the conversation.
-    #[arg(long, default_value_t = 32)]
+    #[arg(long, default_value = "32", value_parser = megabytes)]
     max_result_mb: usize,
 }
 
 impl ReachArgs {
     fn max_result(&self) -> usize {
-        self.max_result_mb << 20
+        self.max_result_mb
     }
     fn reach(&self) -> Reach {
         Reach {
@@ -258,8 +339,48 @@ impl ReachArgs {
             n0: self.n0,
             bind: self.bind,
             lan: self.lan,
+            port: None,
         }
     }
+    /// These settings as command-line arguments, for a command to be run
+    /// again later with the same reach.
+    fn flags(&self) -> Vec<String> {
+        let mut flags = Vec::new();
+        if let Some(relay) = &self.relay {
+            flags.extend(["--relay".to_owned(), relay.clone()]);
+        }
+        if self.relay_only {
+            flags.push("--relay-only".to_owned());
+        }
+        if self.n0 {
+            flags.push("--n0".to_owned());
+        }
+        if let Some(bind) = self.bind {
+            flags.extend(["--bind".to_owned(), bind.to_string()]);
+        }
+        if self.lan {
+            flags.push("--lan".to_owned());
+        }
+        if self.max_result_mb != 32 << 20 {
+            flags.extend([
+                "--max-result-mb".to_owned(),
+                (self.max_result_mb >> 20).to_string(),
+            ]);
+        }
+        flags
+    }
+}
+
+#[derive(Args)]
+struct Share {
+    /// The endpoint ID of the agent to share with, as `plink id` prints it
+    /// there.
+    #[arg(long, value_name = "ID")]
+    to: String,
+    #[command(flatten)]
+    limits: Limits,
+    #[command(flatten)]
+    serve: Serve,
 }
 
 #[derive(Args)]
@@ -268,8 +389,10 @@ struct Serve {
     home: Home,
     #[command(flatten)]
     reach: ReachArgs,
-    /// The public key of an owner whose grants this worker honours.
-    #[arg(long, required = true)]
+    /// The public key of an owner whose grants this worker honours
+    /// (repeatable). The worker's own owner key, which `plink share`
+    /// makes in its directory, is honoured without being named.
+    #[arg(long, value_name = "PUBLIC_KEY")]
     trust: Vec<String>,
     /// An endpoint ID allowed to connect. More can be listed, one per
     /// line, in the `allow` file of the worker's directory.
@@ -282,8 +405,8 @@ struct Serve {
     /// the prompt on its standard input, its answer on its standard output.
     #[arg(long)]
     brain: Option<String>,
-    /// Seconds a delegated task may take.
-    #[arg(long, default_value_t = 600)]
+    /// How long a delegated task may take: seconds, or 90s, 10m, 2h.
+    #[arg(long, default_value = "600", value_parser = seconds)]
     brain_timeout: u64,
     /// Pass this environment variable on to the model (repeatable), such
     /// as GEMINI_API_KEY. Whatever is passed, a misled model can leak.
@@ -303,17 +426,17 @@ struct Serve {
     /// The largest request to take from a caller, in megabytes. It is
     /// read whole before its grant is checked; lower it for a worker
     /// that lets strangers connect.
-    #[arg(long, default_value_t = 16)]
+    #[arg(long, default_value = "16", value_parser = megabytes)]
     max_request_mb: usize,
     /// A mailbox to collect tasks from, by ticket or endpoint ID. Each task
     /// letter is done once, under the grant it carries.
     #[arg(long, requires = "letters_grant")]
     letters: Option<String>,
     /// The grant for the mailbox's own tools, as a file.
-    #[arg(long)]
+    #[arg(long, requires = "letters")]
     letters_grant: Option<PathBuf>,
-    /// Seconds between looks at the mailbox.
-    #[arg(long, default_value_t = 30)]
+    /// How long between looks at the mailbox: seconds, or 30s, 5m.
+    #[arg(long, default_value = "30", value_parser = seconds)]
     letters_every: u64,
     /// The command that starts the MCP server to put behind the gate.
     #[arg(last = true, required = true)]
@@ -332,14 +455,25 @@ struct Connect {
     /// The grant to present, as a file. Not needed with an invite.
     #[arg(long)]
     grant: Option<PathBuf>,
+    /// Do not connect: print an entry for an MCP client's configuration
+    /// that runs this command, under this name, with absolute paths.
+    #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "plink")]
+    print_config: Option<String>,
 }
 
 #[derive(Subcommand)]
 enum GrantCommand {
     /// Make an owner's key. Prints the public key a worker is told to trust.
     Keygen {
+        /// The file to keep the key in. It must not exist yet.
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Print the public key of an owner's key file again.
+    Pubkey {
+        /// The owner's key file.
+        #[arg(long)]
+        key: PathBuf,
     },
     /// Sign a new grant with an owner's key.
     Issue {
@@ -354,6 +488,7 @@ enum GrantCommand {
     },
     /// Add limits to a grant. Needs no key.
     Narrow {
+        /// The grant to narrow, as a file.
         #[arg(long)]
         grant: PathBuf,
         #[command(flatten)]
@@ -361,6 +496,7 @@ enum GrantCommand {
     },
     /// Hand a grant you hold to another agent, with further limits.
     Handoff {
+        /// The grant to hand on, as a file.
         #[arg(long)]
         grant: PathBuf,
         /// The endpoint ID of the agent to hand it to.
@@ -373,12 +509,14 @@ enum GrantCommand {
     },
     /// Describe a grant: its holders, its block identifiers, its rules.
     Inspect {
+        /// The grant to describe, as a file.
         #[arg(long)]
         grant: PathBuf,
     },
     /// On a worker: refuse a grant from now on, by a block identifier that
     /// `inspect` prints. Revoking a block revokes everything built on it.
     Revoke {
+        /// A block identifier: 128 hex characters.
         id: String,
         #[command(flatten)]
         home: Home,
@@ -387,29 +525,29 @@ enum GrantCommand {
 
 #[derive(Args)]
 struct Limits {
-    /// A tool the grant covers.
-    #[arg(long)]
+    /// A tool the grant covers (repeatable).
+    #[arg(long, value_name = "TOOL")]
     tool: Vec<String>,
-    /// TOOL:ARGUMENT=TEXT: the tool's argument must be exactly this text.
-    #[arg(long)]
+    /// The tool's argument must be exactly this text (repeatable).
+    #[arg(long, value_name = "TOOL:ARGUMENT=TEXT")]
     arg: Vec<String>,
-    /// TOOL:ARGUMENT=JSON: the argument must equal this whole number or boolean.
-    #[arg(long)]
+    /// The argument must equal this whole number or boolean (repeatable).
+    #[arg(long, value_name = "TOOL:ARGUMENT=JSON")]
     arg_json: Vec<String>,
-    /// TOOL:ARGUMENT=TEXT: the argument must start with this text.
-    #[arg(long)]
+    /// The argument must start with this text (repeatable).
+    #[arg(long, value_name = "TOOL:ARGUMENT=TEXT")]
     arg_prefix: Vec<String>,
-    /// TOOL:ARGUMENT,ARGUMENT: the tool may be given no other arguments.
-    #[arg(long)]
+    /// The tool may be given no other arguments (repeatable).
+    #[arg(long, value_name = "TOOL:ARGUMENT,ARGUMENT")]
     only_args: Vec<String>,
     /// How many tool calls the grant allows.
     #[arg(long)]
     calls: Option<u64>,
-    /// Seconds until the grant expires.
-    #[arg(long)]
+    /// How long until the grant expires: seconds, or 10m, 12h, 7d.
+    #[arg(long, value_parser = seconds)]
     ttl: Option<u64>,
     /// The endpoint ID of the one worker the grant is for.
-    #[arg(long)]
+    #[arg(long, value_name = "ID")]
     worker: Option<String>,
     /// How many times the grant may be handed on.
     #[arg(long)]
@@ -418,9 +556,9 @@ struct Limits {
     /// included.
     #[arg(long)]
     max_bytes: Option<u64>,
-    /// TOOL:TYPE,TYPE: the media types the tool's content blocks may be,
-    /// such as task:text/plain,image/png.
-    #[arg(long)]
+    /// The media types the tool's content blocks may be, such as
+    /// task:text/plain,image/png (repeatable).
+    #[arg(long, value_name = "TOOL:TYPE,TYPE")]
     content: Vec<String>,
 }
 
@@ -497,7 +635,36 @@ fn holder(id: &str) -> Result<Holder> {
 
 fn read_grant(path: &Path) -> Result<String> {
     let text = fs::read_to_string(path).with_context(|| path.display().to_string())?;
-    Ok(text.trim().to_owned())
+    let text = text.trim();
+    // What `plink grant issue ... > FILE` leaves behind when it fails.
+    anyhow::ensure!(
+        !text.is_empty(),
+        "{} is empty: it holds no grant",
+        path.display()
+    );
+    Ok(text.to_owned())
+}
+
+/// Says so when a new grant never runs out, which is easy to do by
+/// leaving two flags off.
+fn warn_if_unbounded(terms: &Terms) {
+    if terms.expires.is_none() && terms.calls.is_none() {
+        eprintln!(
+            "plink: this grant has no expiry and no budget of calls; limit it with --ttl or --calls"
+        );
+    }
+}
+
+/// Refuses a directory that holds no agent's key: a command that changes
+/// what a running worker or door reads must be pointed at its directory,
+/// not make a fresh one that nothing reads.
+fn existing_home(home: &Home, what: &str) -> Result<()> {
+    anyhow::ensure!(
+        net::is_home(&home.dir),
+        "{} is not {what}'s directory: give --dir or set PLINK_DIR",
+        home.dir.display()
+    );
+    Ok(())
 }
 
 fn owner_key(path: &Path) -> Result<PrivateKey> {
@@ -514,12 +681,21 @@ fn grant_command(command: GrantCommand) -> Result<()> {
                 .create_new(true)
                 .mode(0o600)
                 .open(&out)
-                .with_context(|| out.display().to_string())?;
+                .with_context(|| {
+                    format!(
+                        "{} (to print an existing key's public key: plink grant pubkey --key {})",
+                        out.display(),
+                        out.display()
+                    )
+                })?;
             writeln!(file, "{}", key.to_bytes_hex())?;
             println!("{}", key.public().to_bytes_hex());
         }
+        GrantCommand::Pubkey { key } => println!("{}", owner_key(&key)?.public().to_bytes_hex()),
         GrantCommand::Issue { key, to, limits } => {
-            let token = grant::issue(&owner_key(&key)?, &holder(&to)?, &limits.terms()?)?;
+            let terms = limits.terms()?;
+            let token = grant::issue(&owner_key(&key)?, &holder(&to)?, &terms)?;
+            warn_if_unbounded(&terms);
             println!("{token}");
         }
         GrantCommand::Narrow { grant, limits } => {
@@ -538,25 +714,93 @@ fn grant_command(command: GrantCommand) -> Result<()> {
         }
         GrantCommand::Inspect { grant } => print!("{}", grant::inspect(&read_grant(&grant)?)?),
         GrantCommand::Revoke { id, home } => {
-            if hex::decode(&id).is_err() {
-                bail!("{id:?} is not a block identifier");
-            }
-            fs::create_dir_all(&home.dir)?;
-            ledger::revoke(&home.dir, &id)?;
+            existing_home(&home, "a worker")?;
+            ledger::revoke(&home.dir, &id).with_context(|| format!("{id:?}"))?;
+            eprintln!("plink: revoked in {}", home.dir.display());
         }
     }
     Ok(())
 }
 
-async fn serve(args: Serve) -> Result<()> {
-    let reach = args.reach.reach();
-    let key = net::secret_key(&args.home.dir)?;
-    let owners = args
+/// Completes when the process is told to stop, by Ctrl-C or by SIGTERM.
+/// The signals are taken over when this is called, not when it is first
+/// awaited: call it before saying "ready".
+fn stopped() -> impl Future<Output = ()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut signals =
+        [SignalKind::interrupt(), SignalKind::terminate()].map(|kind| signal(kind).ok());
+    async move {
+        let [interrupt, terminate] = &mut signals;
+        let wait = async |signal: &mut Option<tokio::signal::unix::Signal>| match signal {
+            Some(signal) => {
+                signal.recv().await;
+            }
+            None => std::future::pending().await,
+        };
+        tokio::select! {
+            () = wait(interrupt) => {}
+            () = wait(terminate) => {}
+        }
+    }
+}
+
+/// Serves, and with `share` also lets one agent in, signs it a grant with
+/// the worker's own owner key, and prints the invite.
+async fn serve(args: Serve, share: Option<(String, Limits)>) -> Result<()> {
+    let mut reach = args.reach.reach();
+    let dir = args.home.dir.clone();
+    let key = net::secret_key(&dir)?;
+    let mut owners = args
         .trust
         .iter()
-        .map(|k| PublicKey::from_bytes_hex(k, Algorithm::Ed25519))
-        .collect::<Result<Vec<_>, _>>()
-        .context("--trust takes an owner's public key")?;
+        .map(|k| {
+            PublicKey::from_bytes_hex(k, Algorithm::Ed25519).with_context(|| {
+                format!(
+                    "--trust takes an owner's public key, as `plink grant keygen` prints it, not {k:?}"
+                )
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // The worker's own owner key signs what `plink share` hands out.
+    let own = dir.join("owner.key");
+    let share = match share {
+        Some((to, limits)) => {
+            let to = endpoint_id(&to)?;
+            let mut terms = limits.terms()?;
+            let worker = key.public().to_string();
+            anyhow::ensure!(
+                terms.worker.as_ref().is_none_or(|w| *w == worker),
+                "--worker names another worker; `plink share` grants on this one"
+            );
+            terms.worker = Some(worker);
+            anyhow::ensure!(
+                !terms.tools.is_empty(),
+                "name what to share: give --tool once for each tool"
+            );
+            if !own.exists() {
+                net::create_secret(&own, &PrivateKey::new().to_bytes_hex())?;
+            }
+            net::allow(&dir, &to)?;
+            Some((to, terms))
+        }
+        None => None,
+    };
+    if own.exists() {
+        owners.push(owner_key(&own)?.public());
+    }
+    anyhow::ensure!(
+        !owners.is_empty(),
+        "no owner to honour: give --trust with an owner's public key, or use `plink share`, \
+         which makes an owner key in {}",
+        dir.display()
+    );
+    // The port used last time, so that tickets and invites still work.
+    let pin = args.reach.bind.is_none() && !args.reach.relay_only;
+    if pin {
+        reach.port = fs::read_to_string(dir.join("port"))
+            .ok()
+            .and_then(|text| text.trim().parse().ok());
+    }
     let allow = Allow {
         any: args.allow_any,
         ids: args
@@ -566,16 +810,22 @@ async fn serve(args: Serve) -> Result<()> {
             .collect::<Result<_>>()?,
         file: args.home.dir.join("allow"),
     };
+    if allow.is_empty() {
+        eprintln!(
+            "plink: no agent may connect yet: let one in with `plink allow <ID>`, or start with \
+             --allow or --allow-any"
+        );
+    }
     let letters = match (&args.letters, &args.letters_grant) {
         (Some(mailbox), Some(grant)) => Some(Letters {
             mailbox: mailbox.clone(),
             grant: read_grant(grant)?,
             every: Duration::from_secs(args.letters_every),
+            // A task by letter may take what a delegated task may, and a
+            // little more for the answer to be sealed and posted.
+            task: Duration::from_secs(args.brain_timeout.saturating_add(60)),
             postbox: Postbox::open(&args.home.dir, key.clone())?,
-            done: Done::open(&args.home.dir).or_else(|_| {
-                fs::create_dir_all(&args.home.dir)?;
-                Done::open(&args.home.dir)
-            })?,
+            done: Done::open(&args.home.dir)?,
         }),
         _ => None,
     };
@@ -606,22 +856,36 @@ async fn serve(args: Serve) -> Result<()> {
             .map(|line| vec!["sh".to_owned(), "-c".to_owned(), line]),
         brain_timeout: Duration::from_secs(args.brain_timeout),
         max_result: args.reach.max_result(),
-        max_request: args.max_request_mb << 20,
+        max_request: args.max_request_mb,
         sandbox,
     })?;
     let endpoint = net::endpoint(key, &reach, true).await?;
+    let stop = stopped();
+    if pin && let Some(socket) = endpoint.bound_sockets().iter().find(|s| s.is_ipv4()) {
+        // Not being able to remember the port costs only a new ticket.
+        let _ = fs::write(dir.join("port"), format!("{}\n", socket.port()));
+    }
     let ticket = net::ticket(&endpoint, &reach).await?;
-    println!(
-        "{}",
-        serde_json::json!({"ready": true, "id": endpoint.id().to_string(), "ticket": ticket})
-    );
+    let mut ready = json!({"ready": true, "id": endpoint.id().to_string(), "ticket": ticket});
+    if let Some((to, terms)) = share {
+        let holder = Holder::of_endpoint(&to.to_string())?;
+        let invite = format!(
+            "plink:{ticket}#{}",
+            grant::issue(&owner_key(&own)?, &holder, &terms)?
+        );
+        eprintln!("plink: sharing {} with {to}", terms.tools.join(", "));
+        warn_if_unbounded(&terms);
+        eprintln!(
+            "plink: give that agent this invite. There, `plink connect '<INVITE>'` is a stdio \
+             MCP server, and adding --print-config prints an entry for an MCP client:\n\n{invite}\n"
+        );
+        ready["invite"] = invite.into();
+    }
+    println!("{ready}");
     if let Some(letters) = letters {
         tokio::spawn(letters.run(endpoint.clone(), reach.clone(), gate.clone()));
     }
-    tokio::select! {
-        () = net::serve(endpoint.clone(), gate, allow) => {}
-        _ = tokio::signal::ctrl_c() => {}
-    }
+    net::serve(endpoint.clone(), gate, allow, stop).await;
     endpoint.close().await;
     Ok(())
 }
@@ -631,6 +895,7 @@ struct Letters {
     mailbox: String,
     grant: String,
     every: Duration,
+    task: Duration,
     postbox: Postbox,
     done: Done,
 }
@@ -648,7 +913,12 @@ impl Letters {
                     post::publish(&mut mailbox, &self.postbox).await?;
                     published = true;
                 }
-                post::work(&mut mailbox, &self.postbox, &gate, &mut self.done).await?;
+                let limits = post::Limits {
+                    task: self.task,
+                    ..post::Limits::default()
+                };
+                post::work_within(&mut mailbox, &self.postbox, &gate, &mut self.done, limits)
+                    .await?;
                 conn.close(0u32.into(), b"done");
                 anyhow::Ok(())
             };
@@ -735,18 +1005,23 @@ fn worker_and_grant<'a>(worker: &'a str, grant: Option<&Path>) -> Result<(&'a st
     match (split_invite(worker), grant) {
         (Some((ticket, grant)), None) => Ok((ticket, grant.to_owned())),
         (None, Some(grant)) => Ok((worker, read_grant(grant)?)),
-        (Some(_), Some(_)) => bail!("an invite already holds its grant"),
-        (None, None) => bail!("give --grant, or an invite in place of the ticket"),
+        (Some(_), Some(_)) => bail!("an invite already holds its grant: leave --grant off"),
+        (None, None) => bail!(
+            "give --grant FILE, or an invite in place of the ticket (the worker's side makes \
+             one with `plink share` or `plink invite`)"
+        ),
     }
 }
 
 async fn door_command(command: DoorCommand) -> Result<()> {
     let (worker, home, reach, grant, listen, allow_origin, timeout, public_url) = match command {
         DoorCommand::Pair { label, home } => {
+            existing_home(&home, "a door")?;
             println!("{}", plink::oauth::pair(&home.dir, &label)?);
             return Ok(());
         }
         DoorCommand::Unpair { label, home } => {
+            existing_home(&home, "a door")?;
             let gone = plink::oauth::unpair(&home.dir, &label)?;
             anyhow::ensure!(gone > 0, "nothing is paired as {label}");
             return Ok(());
@@ -758,6 +1033,8 @@ async fn door_command(command: DoorCommand) -> Result<()> {
             return Ok(());
         }
         DoorCommand::Key(DoorKeyCommand::New { label, home }) => {
+            // Made here if need be: this is the first command a door is given.
+            net::secret_key(&home.dir)?;
             println!("{}", door::new_key(&home.dir, &label)?);
             return Ok(());
         }
@@ -768,6 +1045,7 @@ async fn door_command(command: DoorCommand) -> Result<()> {
             return Ok(());
         }
         DoorCommand::Key(DoorKeyCommand::Remove { label, home }) => {
+            existing_home(&home, "a door")?;
             return door::remove_key(&home.dir, &label);
         }
         DoorCommand::Run {
@@ -818,22 +1096,48 @@ async fn door_command(command: DoorCommand) -> Result<()> {
         public_url,
     };
     let (bound, serve) = Door::open(config, dial)?.bind(listen).await?;
+    let stop = stopped();
     println!(
         "{}",
         json!({"ready": true, "id": endpoint.id().to_string(), "listen": bound.to_string(), "path": door::PATH})
     );
     tokio::select! {
         () = serve => {}
-        _ = tokio::signal::ctrl_c() => {}
+        () = stop => {}
     }
     endpoint.close().await;
     Ok(())
+}
+
+/// An entry for an MCP client's configuration that runs `plink connect`
+/// as it was given, with every path absolute: the client decides the
+/// working directory, and a relative `--dir` would there be a new agent.
+fn client_config(args: &Connect, name: &str) -> Result<String> {
+    let absolute = |path: &Path| -> Result<String> {
+        let path = std::path::absolute(path).with_context(|| path.display().to_string())?;
+        Ok(path.display().to_string())
+    };
+    let mut command = vec!["connect".to_owned(), args.worker.clone()];
+    command.extend(["--dir".to_owned(), absolute(&args.home.dir)?]);
+    if let Some(grant) = &args.grant {
+        command.extend(["--grant".to_owned(), absolute(grant)?]);
+    }
+    command.extend(args.reach.flags());
+    let plink = std::env::current_exe().context("finding the plink binary")?;
+    let entry = json!({"mcpServers": {name: {"command": plink, "args": command}}});
+    Ok(serde_json::to_string_pretty(&entry)?)
 }
 
 async fn connect_command(args: Connect) -> Result<()> {
     let reach = args.reach.reach();
     let (worker, grant) = worker_and_grant(&args.worker, args.grant.as_deref())?;
     let key = net::secret_key(&args.home.dir)?;
+    if let Some(name) = &args.print_config {
+        net::target(worker, &reach)?;
+        println!("{}", client_config(&args, name)?);
+        return Ok(());
+    }
+    let me = key.public();
     let asked = Audit::open(&args.home.dir.join("asked.jsonl"))?;
     let endpoint = net::endpoint(key, &reach, false).await?;
     let (conn, send, recv) = net::dial(&endpoint, net::target(worker, &reach)?).await?;
@@ -849,6 +1153,10 @@ async fn connect_command(args: Connect) -> Result<()> {
     .await;
     // Why the worker closed, when it said: for one, "not on the allow-list".
     let done = done.map_err(|e| match conn.close_reason() {
+        Some(reason) if reason.to_string().contains("allow-list") => anyhow!(
+            "the worker closed the connection: {reason}. This agent is {me}: on the worker, \
+             run `plink allow {me}`"
+        ),
         Some(reason) => anyhow!("the worker closed the connection: {reason}"),
         None => e,
     });
@@ -881,7 +1189,24 @@ async fn attach(socket: &Path) -> Result<()> {
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Id { home } => println!("{}", net::secret_key(&home.dir)?.public()),
-        Command::Serve(args) => serve(args).await?,
+        Command::Share(args) => {
+            let Share {
+                to,
+                limits,
+                serve: args,
+            } = *args;
+            serve(args, Some((to, limits))).await?;
+        }
+        Command::Serve(args) => serve(args, None).await?,
+        Command::Allow { id, home } => {
+            existing_home(&home, "a worker")?;
+            let id = endpoint_id(&id)?;
+            if net::allow(&home.dir, &id)? {
+                eprintln!("plink: {id} may now connect");
+            } else {
+                eprintln!("plink: {id} was already allowed");
+            }
+        }
         Command::Connect(args) => connect_command(args).await?,
         Command::Grant(command) => grant_command(command)?,
         Command::Attach { socket } => attach(&socket).await?,
@@ -898,11 +1223,17 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Letter(command) => letter_command(command).await?,
         Command::Door(command) => door_command(command).await?,
         Command::Invite { ticket, grant } => {
-            EndpointTicket::from_str(&ticket).map_err(|e| anyhow!("not a ticket: {e}"))?;
+            net::target(&ticket, &Reach::default())?;
             println!("plink:{ticket}#{}", read_grant(&grant)?);
         }
         Command::Nearby { seconds } => {
-            for addr in net::nearby(Duration::from_secs(seconds)).await? {
+            let found = net::nearby(Duration::from_secs(seconds)).await?;
+            if found.is_empty() {
+                eprintln!(
+                    "plink: no worker announced itself: a worker is found only if it runs with --lan"
+                );
+            }
+            for addr in found {
                 let ticket = EndpointTicket::new(addr.clone()).to_string();
                 println!("{}", json!({"id": addr.id.to_string(), "ticket": ticket}));
             }

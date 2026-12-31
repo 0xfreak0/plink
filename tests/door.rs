@@ -38,6 +38,8 @@ struct Options<'a> {
     origins: &'a [&'a str],
     timeout: Duration,
     public_url: Option<&'a str>,
+    /// How many of the first dials reach nobody and never return.
+    stalled_dials: usize,
 }
 
 impl Default for Options<'_> {
@@ -48,6 +50,7 @@ impl Default for Options<'_> {
             origins: &[],
             timeout: Duration::from_secs(30),
             public_url: None,
+            stalled_dials: 0,
         }
     }
 }
@@ -93,13 +96,16 @@ impl World {
         // as the door's key.
         let dials = Arc::new(AtomicUsize::new(0));
         let session = Arc::new(Mutex::new(None));
+        let stalled = options.stalled_dials;
         let dial: Dial = {
             let (dials, session) = (dials.clone(), session.clone());
             Arc::new(move || {
                 let (gate, door_id) = (gate.clone(), door_id.clone());
                 let (dials, session) = (dials.clone(), session.clone());
                 Box::pin(async move {
-                    dials.fetch_add(1, Ordering::SeqCst);
+                    if dials.fetch_add(1, Ordering::SeqCst) < stalled {
+                        std::future::pending::<()>().await;
+                    }
                     // One pipe each way, like the two halves of a QUIC
                     // stream: either side closing its half is seen at once.
                     let (write, far_read) = tokio::io::duplex(1 << 20);
@@ -146,6 +152,19 @@ impl World {
 
     fn door_dir(&self) -> PathBuf {
         self.dir.path().join("door")
+    }
+
+    /// The door's address without a path.
+    fn base(&self) -> &str {
+        self.url.trim_end_matches(door::PATH)
+    }
+
+    /// What the door's own record holds, one entry per tool call.
+    fn asked(&self) -> Vec<Value> {
+        let text = fs::read_to_string(self.door_dir().join("asked.jsonl")).unwrap_or_default();
+        text.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
     }
 
     /// What the worker's gate recorded.
@@ -955,14 +974,6 @@ async fn an_assistant_finds_its_way_from_a_refusal_to_a_token_and_in() {
     );
     assert_eq!(echo_as(&w, access2).await, StatusCode::OK);
     assert_eq!(echo_as(&w, &access).await, StatusCode::UNAUTHORIZED);
-    let (status, _) = s
-        .token(&[("grant_type", "refresh_token"), ("refresh_token", &refresh)])
-        .await;
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "a refresh token works once"
-    );
     assert_eq!(
         echo_as(&w, refresh2).await,
         StatusCode::UNAUTHORIZED,
@@ -1194,15 +1205,24 @@ async fn strangers_registering_cannot_push_out_a_client_that_is_paired() {
     let w = World::signing_in().await;
     let s = SignIn::new(&w, "none").await;
     let (access, refresh) = s.tokens("gemini").await;
+    let mut turned_away = 0;
     for i in 0..80 {
         let meta = json!({"client_name": format!("flood {i}"), "redirect_uris": [BACK]});
-        assert_eq!(w.register(meta).await.status(), StatusCode::CREATED);
+        let response = w.register(meta).await;
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            turned_away += 1;
+            let told: Value = response.json_value().await;
+            assert!(told["error"].is_string(), "{told}");
+        } else {
+            assert_eq!(response.status(), StatusCode::CREATED);
+        }
     }
+    // Eighty in a row is more than a minute's worth, or two minutes'.
+    assert!(turned_away >= 40, "{turned_away} were turned away");
     let stored: Value =
         serde_json::from_slice(&fs::read(w.door_dir().join("door-oauth.json")).unwrap()).unwrap();
-    assert_eq!(
-        stored["clients"].as_object().unwrap().len(),
-        64,
+    assert!(
+        stored["clients"].as_object().unwrap().len() <= 64,
         "what strangers can fill is bounded"
     );
     assert_eq!(echo_as(&w, &access).await, StatusCode::OK);
@@ -1235,4 +1255,429 @@ async fn a_door_without_a_public_address_has_no_sign_in() {
         .post_as("nothing", &request(1, "tools/list", json!({})), &[])
         .await;
     assert_eq!(refused.headers()["www-authenticate"], "Bearer");
+}
+
+// ---------------------------------------------------------------------
+// What a review found
+
+#[tokio::test]
+async fn the_approval_form_is_posted_as_a_browser_posts_it() {
+    let w = World::signing_in().await;
+    let s = SignIn::new(&w, "none").await;
+    let url = s.authorize_url(&[]);
+
+    // Under `no-referrer` a browser posts the form with `Origin: null`,
+    // and the owner could never say yes.
+    let page = s.http.get(&url).send().await.unwrap();
+    assert_eq!(page.headers()["referrer-policy"], "same-origin");
+
+    let form = [("pairing", w.pair("gemini")), ("answer", "yes".to_owned())];
+    let post = |origin: &'static str| {
+        let sending = s.http.post(&url).header("origin", origin).form(&form);
+        async move { sending.send().await.unwrap().status() }
+    };
+    // A sandboxed frame or a page that hides where it is from says
+    // `null`, and is not the door's own page.
+    assert_eq!(post("null").await, StatusCode::FORBIDDEN);
+    assert_eq!(post(PUBLIC).await, StatusCode::FOUND);
+}
+
+#[tokio::test]
+async fn a_client_may_name_itself_in_the_header_and_in_the_body() {
+    let w = World::signing_in().await;
+    // RFC 7591: a client that does not say gets `client_secret_basic`.
+    let s = SignIn::new(&w, "client_secret_basic").await;
+    let secret = s.secret.clone().expect("it was given a secret");
+    let exchange = |code: String, named: &str| {
+        let form = [
+            ("grant_type", "authorization_code".to_owned()),
+            ("code", code),
+            ("redirect_uri", BACK.to_owned()),
+            ("code_verifier", s.verifier.clone()),
+            ("client_id", named.to_owned()),
+        ];
+        let sending = s
+            .http
+            .post(w.at(&format!("{PUBLIC}/token")))
+            .basic_auth(&s.client_id, Some(&secret))
+            .form(&form);
+        async move {
+            let response = sending.send().await.unwrap();
+            (response.status(), response.json_value().await)
+        }
+    };
+
+    let (status, body) = exchange(s.code("claude").await, &s.client_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let access = body["access_token"].as_str().unwrap();
+    assert_eq!(echo_as(&w, access).await, StatusCode::OK);
+
+    // Two names that disagree are not sorted out in the client's favour.
+    let other = SignIn::new(&w, "none").await;
+    let (status, body) = exchange(s.code("claude").await, &other.client_id).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("invalid_client")),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn strangers_registering_cannot_push_out_a_client_that_is_signing_in() {
+    let w = World::signing_in().await;
+    let s = SignIn::new(&w, "none").await;
+    let file = w.door_dir().join("door-oauth.json");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    // As if strangers had registered 63 more, `at` seconds into the day.
+    let strangers = |at: i64| {
+        let mut stored: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        for i in 0..63 {
+            stored["clients"][format!("plinkc_stranger{i}")] =
+                json!({"name": "stranger", "redirects": [BACK], "secret": null, "at": at});
+        }
+        fs::write(&file, stored.to_string()).unwrap();
+    };
+    let clients = || {
+        let stored: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        stored["clients"].as_object().unwrap().len()
+    };
+    let meta = json!({"client_name": "one more", "redirect_uris": [BACK]});
+
+    // Full of clients that have all just registered: the next is told to
+    // come back, and nobody is forgotten for it.
+    strangers(now + 5);
+    let full = w.register(meta.clone()).await;
+    assert_eq!(full.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(full.headers()["content-type"], "application/json");
+    assert_eq!(full.json_value().await["error"], "too_many_clients");
+    assert_eq!(clients(), 64);
+    // The client that registered first, and holds nothing yet, finishes.
+    let (access, _) = s.tokens("gemini").await;
+    assert_eq!(echo_as(&w, &access).await, StatusCode::OK);
+
+    // Clients that registered an hour ago and never signed in make room.
+    strangers(now - 3600);
+    assert_eq!(w.register(meta).await.status(), StatusCode::CREATED);
+    assert_eq!(clients(), 64);
+    assert_eq!(echo_as(&w, &access).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_assistant_cancels_a_request_by_its_own_number_for_it() {
+    let dir = TempDir::new().unwrap();
+    let mark = dir.path().join("mark");
+    let w = World::new(Options {
+        tools: &["task"],
+        brain: Some(slow_brain(&mark)),
+        ..Options::default()
+    })
+    .await;
+    // The door numbers what it sends on from 1; the assistant says 41.
+    let task = request(
+        41,
+        "tools/call",
+        json!({"name": "task", "arguments": {"prompt": "go"}}),
+    );
+    let cancel =
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 41}});
+    let (answer, cancelled) = tokio::join!(w.post(&task), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        w.post(&cancel).await.status()
+    });
+    assert_eq!(cancelled, StatusCode::ACCEPTED);
+    let answer: Value = answer.json_value().await;
+    assert_eq!(answer["id"], 41);
+    assert_eq!(answer["error"]["code"], -32800, "{answer}");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!mark.exists(), "the worker's model was stopped");
+
+    // A number that is nobody's request cancels nothing.
+    let stray =
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}});
+    let (answer, _) = tokio::join!(w.post(&task), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        w.post(&stray).await.status()
+    });
+    let answer: Value = answer.json_value().await;
+    assert_eq!(answer["result"]["content"][0]["text"], "finished");
+}
+
+#[tokio::test]
+async fn a_dial_that_reaches_nobody_does_not_hold_up_the_next_request() {
+    let w = World::new(Options {
+        timeout: Duration::from_millis(500),
+        stalled_dials: 1,
+        ..Options::default()
+    })
+    .await;
+    let echo = request(
+        7,
+        "tools/call",
+        json!({"name": "echo", "arguments": {"text": "hi"}}),
+    );
+    assert_eq!(w.post(&echo).await.status(), StatusCode::GATEWAY_TIMEOUT);
+    // The first dial is given up too, and the next request dials again.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        w.call("echo", json!({"text": "second try"})).await,
+        (StatusCode::OK, "second try".to_owned())
+    );
+    assert_eq!(w.dials.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_key_and_a_pairing_of_one_name_are_two_callers() {
+    let w = World::signing_in().await;
+    let key = door::new_key(&w.door_dir(), "gemini").unwrap();
+    let first = SignIn::new(&w, "none").await;
+    let second = SignIn::new(&w, "none").await;
+    let (token, _) = first.tokens("gemini").await;
+    let (other, _) = second.tokens("gemini").await;
+
+    let initialize = request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-11-25", "capabilities": {}}),
+    );
+    for caller in [&key, &token, &other] {
+        assert_eq!(
+            w.post_as(caller, &initialize, &[]).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(echo_as(&w, caller).await, StatusCode::OK);
+    }
+    assert_eq!(
+        w.dials.load(Ordering::SeqCst),
+        3,
+        "one conversation each, and nobody's handshake ended another's"
+    );
+
+    // The record says which of them asked.
+    let asked = w.asked();
+    assert_eq!(asked.len(), 3);
+    assert!(asked.iter().all(|e| e["key"] == "gemini"), "{asked:?}");
+    assert_eq!(
+        (&asked[0]["kind"], &asked[0]["client"]),
+        (&json!("key"), &Value::Null)
+    );
+    assert_eq!(
+        (&asked[1]["kind"], &asked[1]["client"]),
+        (&json!("oauth"), &json!(first.client_id))
+    );
+    assert_eq!(asked[2]["client"], second.client_id.as_str());
+
+    // Removing the key leaves the pairing, and the other way about.
+    door::remove_key(&w.door_dir(), "gemini").unwrap();
+    assert_eq!(echo_as(&w, &key).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(echo_as(&w, &token).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_spent_refresh_token_used_again_takes_its_successors_with_it() {
+    let w = World::signing_in().await;
+    let s = SignIn::new(&w, "none").await;
+    let (_, stolen) = s.tokens("gemini").await;
+    let s = &s;
+    let refresh = |token: String| async move {
+        s.token(&[("grant_type", "refresh_token"), ("refresh_token", &token)])
+            .await
+    };
+
+    // Whoever uses it first, thief or client, gets a new pair.
+    let (status, fresh) = refresh(stolen.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{fresh}");
+    let (status, newer) = refresh(fresh["refresh_token"].as_str().unwrap().to_owned()).await;
+    assert_eq!(status, StatusCode::OK, "{newer}");
+    let access = newer["access_token"].as_str().unwrap();
+    assert_eq!(echo_as(&w, access).await, StatusCode::OK);
+
+    // The other one's turn: refused, and the door cannot tell which of
+    // the two is the client, so what came of the token goes as well.
+    let (status, _) = refresh(stolen).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a refresh token works once"
+    );
+    assert_eq!(echo_as(&w, access).await, StatusCode::UNAUTHORIZED);
+    let (status, _) = refresh(newer["refresh_token"].as_str().unwrap().to_owned()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Another client under the same label is not touched by any of it,
+    // and a made-up token costs nobody anything.
+    let bystander = SignIn::new(&w, "none").await;
+    let (theirs, _) = bystander.tokens("gemini").await;
+    let (status, _) = refresh("plinkrt_0000.made-up".to_owned()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(echo_as(&w, &theirs).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn unpairing_also_ends_a_sign_in_that_is_half_way() {
+    let w = World::signing_in().await;
+    let s = SignIn::new(&w, "none").await;
+    // The owner said yes, thought better of it, and the client still
+    // holds a code.
+    let code = s.code("gemini").await;
+    plink::oauth::unpair(&w.door_dir(), "gemini").unwrap();
+    let (status, body) = s.exchange(&code, &s.verifier).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_grant")),
+        "{body}"
+    );
+    assert!(plink::oauth::paired(&w.door_dir()).unwrap().is_empty());
+
+    // Pairing again afterwards works as it always did.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (access, _) = s.tokens("gemini").await;
+    assert_eq!(echo_as(&w, &access).await, StatusCode::OK);
+}
+
+#[test]
+fn keys_made_at_the_same_moment_are_all_kept_and_kept_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let door_dir = dir.path().join("door");
+    let labels: Vec<String> = (0..16).map(|i| format!("key-{i:02}")).collect();
+    std::thread::scope(|scope| {
+        for label in &labels {
+            let door_dir = &door_dir;
+            scope.spawn(move || door::new_key(door_dir, label).unwrap());
+        }
+    });
+    let mut kept = door::key_labels(&door_dir).unwrap();
+    kept.sort();
+    assert_eq!(kept, labels);
+    std::thread::scope(|scope| {
+        for label in &labels[..8] {
+            let door_dir = &door_dir;
+            scope.spawn(move || door::remove_key(door_dir, label).unwrap());
+        }
+        scope.spawn(|| door::new_key(&door_dir, "late").unwrap());
+    });
+    let mut kept = door::key_labels(&door_dir).unwrap();
+    kept.sort();
+    let mut left = labels[8..].to_vec();
+    left.push("late".to_owned());
+    assert_eq!(kept, left);
+
+    // The directory holds a record of what was asked; it is the owner's.
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&door_dir), 0o700);
+    assert_eq!(mode(&door_dir.join("door-keys")), 0o600);
+    plink::oauth::pair(&door_dir, "gemini").unwrap();
+    assert_eq!(mode(&door_dir.join("door-oauth.json")), 0o600);
+
+    // A label is as long for a key as for a pairing.
+    assert!(door::new_key(&door_dir, &"a".repeat(64)).is_ok());
+    assert!(door::new_key(&door_dir, &"a".repeat(65)).is_err());
+}
+
+#[tokio::test]
+async fn the_issuer_is_the_public_address_as_a_browser_spells_it() {
+    let w = World::new(Options {
+        public_url: Some("https://Door.Test:443/"),
+        ..Options::default()
+    })
+    .await;
+    let doc = format!("{}/.well-known/oauth-authorization-server", w.base());
+    let server: Value = w.http.get(doc).send().await.unwrap().json_value().await;
+    assert_eq!(server["issuer"], PUBLIC);
+    assert_eq!(server["token_endpoint"], format!("{PUBLIC}/token"));
+    let doc = format!("{}/.well-known/oauth-protected-resource", w.base());
+    let resource: Value = w.http.get(doc).send().await.unwrap().json_value().await;
+    assert_eq!(resource["resource"], format!("{PUBLIC}/mcp"));
+
+    // The door's own page, posting to itself, is known for what it is.
+    let s = SignIn::new(&w, "none").await;
+    let form = [("pairing", w.pair("gemini")), ("answer", "yes".to_owned())];
+    let own = s
+        .http
+        .post(s.authorize_url(&[]))
+        .header("origin", PUBLIC)
+        .form(&form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(own.status(), StatusCode::FOUND);
+    let back = pairs(own.headers()["location"].to_str().unwrap());
+    assert_eq!(back["iss"], PUBLIC);
+}
+
+#[tokio::test]
+async fn a_body_that_never_arrives_is_not_waited_for() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let w = World::new(Options {
+        timeout: Duration::from_millis(500),
+        public_url: Some(PUBLIC),
+        ..Options::default()
+    })
+    .await;
+    let addr = w.base().trim_start_matches("http://").to_owned();
+    let key = format!("Authorization: Bearer {}\r\n", w.key);
+    // A stranger at the sign-in, and a key holder at the door itself.
+    for (path, auth) in [
+        ("/register", ""),
+        ("/token", ""),
+        (door::PATH, key.as_str()),
+    ] {
+        let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: door\r\nContent-Type: application/json\r\n{auth}Content-Length: 100\r\n\r\n{{"
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = [0; 12];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut answer))
+            .await
+            .unwrap_or_else(|_| panic!("{path} was left open"))
+            .unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 408", "{path}");
+    }
+}
+
+#[tokio::test]
+async fn small_points_of_http_are_kept() {
+    let w = World::signing_in().await;
+    // RFC 9110: the name of an authentication scheme is in any case.
+    let listing = request(1, "tools/list", json!({}));
+    for scheme in ["bearer", "BEARER"] {
+        let listed = w
+            .http
+            .post(&w.url)
+            .header("authorization", format!("{scheme} {}", w.key))
+            .body(listing.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(listed.status(), StatusCode::OK, "{scheme}");
+    }
+    let basic = w
+        .http
+        .post(&w.url)
+        .header("authorization", format!("Basic {}", w.key))
+        .body(listing.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(basic.status(), StatusCode::UNAUTHORIZED);
+
+    // An address that is not there is not there; one that is, asked the
+    // wrong way, says so.
+    let get = |path: &str| {
+        let sending = w.http.get(format!("{}{path}", w.base())).send();
+        async move { sending.await.unwrap().status() }
+    };
+    assert_eq!(
+        get("/.well-known/oauth-nothing").await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(get("/token").await, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        get("/.well-known/oauth-authorization-server").await,
+        StatusCode::OK
+    );
 }

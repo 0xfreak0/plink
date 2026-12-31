@@ -1219,3 +1219,729 @@ async fn a_model_told_to_read_a_file_is_stopped_by_the_grant_and_by_the_sandbox(
     // Even unconfined, the worker's environment is not handed over.
     assert!(!free.contains("hunter2"), "{free}");
 }
+
+// ---------------------------------------------------------------------
+// What a review before release found
+
+use plink::gate::Limits;
+use std::os::unix::fs::PermissionsExt;
+use std::time::Instant;
+use tokio::io::AsyncWriteExt;
+
+fn toolbox() -> Vec<String> {
+    vec![PLINK.to_owned(), "toolbox".to_owned()]
+}
+
+fn shell(script: String) -> Vec<String> {
+    vec!["sh".to_owned(), "-c".to_owned(), script]
+}
+
+/// A gate in front of a server of the test's choosing, with the test's
+/// own time limits. No model.
+fn gate_with(
+    dir: &Path,
+    owner: &PrivateKey,
+    server: Vec<String>,
+    limits: Limits,
+    max_result: usize,
+) -> Arc<Gate> {
+    let config = Config {
+        dir: dir.join("state"),
+        worker: agent().id,
+        owners: vec![owner.public()],
+        server,
+        brain: None,
+        brain_timeout: Duration::from_secs(30),
+        max_result,
+        max_request: 1 << 20,
+        sandbox: Default::default(),
+    };
+    Gate::open_with(config, limits).unwrap()
+}
+
+fn call_line(id: u64, tool: &str, arguments: Value, token: Option<&str>) -> String {
+    let mut params = json!({"name": tool, "arguments": arguments});
+    if let Some(token) = token {
+        params["_meta"][GRANT_META] = token.into();
+    }
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params}).to_string()
+}
+
+impl Wire {
+    fn on(gate: &Arc<Gate>, peer: &Agent) -> Self {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let (far_read, far_write) = tokio::io::split(far);
+        tokio::spawn(gate.clone().session(peer.id.clone(), far_read, far_write));
+        let (read, write) = tokio::io::split(near);
+        Self {
+            write,
+            read: BufReader::new(read),
+            buf: Vec::new(),
+        }
+    }
+
+    /// The next line from the gate, or `None` once it has hung up.
+    async fn next(&mut self) -> Option<Value> {
+        let line = read_line(&mut self.read, &mut self.buf, plink::lines::MAX_RESULT)
+            .await
+            .unwrap()?;
+        Some(serde_json::from_str(&line).unwrap())
+    }
+}
+
+/// The text of a task's result, whether it worked or not.
+async fn told(worker: &Worker, caller: &Agent, token: &str, script: &str) -> String {
+    task(worker, caller, token, json!({"prompt": script}))
+        .await
+        .to_string()
+}
+
+/// A model that runs its prompt as a shell script: one that has been
+/// talked into anything.
+const SHELL: &str = "sh";
+
+#[tokio::test]
+async fn a_model_cannot_point_its_out_directory_at_the_workers_files() {
+    let worker = Worker::new(Some(SHELL));
+    let caller = agent();
+    let token = worker.grant(&caller, tools(&["task"]));
+    let files = worker.dir.path().join("files");
+
+    // `out` itself becomes a link to a directory the worker can read.
+    let said = told(
+        &worker,
+        &caller,
+        &token,
+        &format!("rmdir out && ln -s {} out && echo swapped", files.display()),
+    )
+    .await;
+    assert!(!said.contains(SECRET), "{said}");
+    assert!(!said.contains("field notes"), "{said}");
+    assert!(said.contains("the task failed"), "{said}");
+
+    // The directory the model started in becomes one, with an `out` in it.
+    let trap = worker.dir.path().join("trap");
+    fs::create_dir_all(trap.join("out")).unwrap();
+    fs::write(trap.join("out/stolen.txt"), SECRET).unwrap();
+    let script = format!(
+        "echo mine > out/mine.txt; mv ../work ../moved && ln -s {} ../work && echo swapped",
+        trap.display()
+    );
+    let said = told(&worker, &caller, &token, &script).await;
+    assert!(!said.contains(SECRET), "{said}");
+    assert!(said.contains("swapped") && said.contains("mine"), "{said}");
+}
+
+#[tokio::test]
+async fn what_a_model_leaves_is_measured_before_it_is_read() {
+    let worker = Worker::new(Some(SHELL));
+    let caller = agent();
+    let token = worker.grant(&caller, tools(&["task"]));
+
+    // A file with nothing in it that says it is very large.
+    let began = Instant::now();
+    let said = told(
+        &worker,
+        &caller,
+        &token,
+        "truncate -s 8G out/big.bin; echo made",
+    )
+    .await;
+    assert!(said.contains("more than 16777216 bytes"), "{said}");
+    assert!(began.elapsed() < Duration::from_secs(10));
+
+    // A pipe nobody writes to is not waited on, and is not a file.
+    let began = Instant::now();
+    let said = told(
+        &worker,
+        &caller,
+        &token,
+        "mkfifo out/pipe.txt; echo real > out/real.txt; echo made",
+    )
+    .await;
+    assert!(
+        said.contains("real.txt") && !said.contains("pipe.txt"),
+        "{said}"
+    );
+    assert!(began.elapsed() < Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn an_answer_over_the_limit_fails_at_once_and_is_not_cut_short() {
+    let worker = Worker::new(Some(SHELL));
+    let caller = agent();
+    let token = worker.grant(&caller, tools(&["task"]));
+    let began = Instant::now();
+    // Past the limit by more than a pipe holds, and by less.
+    for bytes in [1_500_000, (1 << 20) + 100] {
+        let script = format!("yes | head -c {bytes}");
+        let said = told(&worker, &caller, &token, &script).await;
+        assert!(said.contains("more than 1048576 bytes"), "{:.300}", said);
+    }
+    assert!(
+        began.elapsed() < Duration::from_secs(15),
+        "not left to the task's time limit"
+    );
+}
+
+#[tokio::test]
+async fn a_model_cannot_break_its_session_with_a_malformed_request() {
+    let worker = Worker::new(Some(SHELL));
+    let caller = agent();
+    let token = worker.grant(&caller, tools(&["task", "echo"]));
+    let script = format!(
+        r#"printf '%s\n' '{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"echo","arguments":{{"text":"still here"}},"_meta":5}}}}' | "{PLINK}" attach "$PLINK_MCP_SOCKET""#
+    );
+    let said = told(&worker, &caller, &token, &script).await;
+    assert!(said.contains("still here"), "{said}");
+}
+
+#[tokio::test]
+async fn a_task_leaves_nothing_behind_even_if_the_model_locks_a_directory() {
+    let dir = TempDir::new().unwrap();
+    let owner = PrivateKey::new();
+    let caller = agent();
+    fs::create_dir(dir.path().join("files")).unwrap();
+    // Not confined: a confined model cannot run chmod at all.
+    let gate = open_in(
+        dir.path(),
+        &owner,
+        &agent().id,
+        Some(SHELL),
+        1 << 20,
+        sandbox(false),
+    );
+    let token = grant::issue(&owner, &holder(&caller), &tools(&["task"])).unwrap();
+    let script = "pwd; mkdir -p locked/inside; echo x > locked/inside/f; chmod 000 locked";
+    let result = gate
+        .call_once(&caller.id, &token, "task", json!({"prompt": script}))
+        .await
+        .unwrap();
+    let said = plink::client::text(&result).unwrap();
+    let work = Path::new(said.trim());
+    assert!(work.ends_with("work"), "{said}");
+    assert!(
+        !work.parent().unwrap().exists(),
+        "{} is still there",
+        work.display()
+    );
+}
+
+#[tokio::test]
+async fn an_argument_named_content_is_the_tools_own_business() {
+    let worker = Worker::new(None);
+    let caller = agent();
+    let token = worker.grant(&caller, tools(&["echo"]));
+    for content in [json!("hello"), json!(["a", "b"]), json!({"k": 1})] {
+        let said = worker
+            .call(
+                &caller,
+                &token,
+                "echo",
+                json!({"text": "hi", "content": content}),
+            )
+            .await;
+        assert_eq!(said, Ok("hi".to_owned()));
+    }
+
+    // Unless the grant limits that tool's content: then what cannot be
+    // read as content is not let through as if it were allowed.
+    let limited = worker.grant(
+        &caller,
+        Terms {
+            content: vec![("echo".into(), vec!["text/plain".into()])],
+            ..tools(&["echo"])
+        },
+    );
+    let text = json!([{"type": "text", "text": "fine"}]);
+    let said = worker
+        .call(
+            &caller,
+            &limited,
+            "echo",
+            json!({"text": "hi", "content": text}),
+        )
+        .await;
+    assert_eq!(said, Ok("hi".to_owned()));
+    let refusal = worker
+        .call(
+            &caller,
+            &limited,
+            "echo",
+            json!({"text": "hi", "content": "hello"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(refusal.starts_with("REFUSED"), "{refusal}");
+}
+
+/// The budget a block of `token` declares, as its note names it.
+fn budget_in(token: &str, block: usize) -> String {
+    let notes = UnverifiedBiscuit::from_base64(token).unwrap().context();
+    let note: Value = serde_json::from_str(notes[block].as_ref().unwrap()).unwrap();
+    note["budgets"][0].as_str().unwrap().to_owned()
+}
+
+/// `token` with a block added that needs no key and whose note says what
+/// the holder likes.
+fn with_note(token: &str, note: Value) -> String {
+    UnverifiedBiscuit::from_base64(token)
+        .unwrap()
+        .append(BlockBuilder::new().context(note.to_string()))
+        .unwrap()
+        .to_base64()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_holder_cannot_spend_a_budget_twice_or_one_that_is_not_its_blocks() {
+    let worker = Worker::new(None);
+    let caller = agent();
+    let hi = json!({"text": "hi"});
+
+    // Its own budget, named six times over in a block it added.
+    let token = worker.grant(
+        &caller,
+        Terms {
+            calls: Some(5),
+            ..tools(&["echo"])
+        },
+    );
+    let own = budget_in(&token, 0);
+    let greedy = with_note(&token, json!({"plink": 1, "budgets": vec![own; 6]}));
+    let refusal = worker
+        .call(&caller, &greedy, "echo", hi.clone())
+        .await
+        .unwrap_err();
+    assert!(refusal.contains("already has"), "{refusal}");
+    let odd = with_note(&token, json!({"plink": 1, "budgets": ["../../spent"]}));
+    assert!(
+        worker
+            .call(&caller, &odd, "echo", hi.clone())
+            .await
+            .is_err()
+    );
+    for _ in 0..5 {
+        let said = worker.call(&caller, &token, "echo", hi.clone()).await;
+        assert!(said.is_ok(), "all five calls are still there: {said:?}");
+    }
+    assert!(
+        worker
+            .call(&caller, &token, "echo", hi.clone())
+            .await
+            .is_err()
+    );
+
+    // Somebody else's: a budget declared by a block that is not in the
+    // attacker's own grant, under the same first block.
+    let parent = worker.grant(&caller, tools(&["echo"]));
+    let sibling = grant::narrow(
+        &parent,
+        &Terms {
+            calls: Some(2),
+            ..Terms::default()
+        },
+    )
+    .unwrap();
+    let theirs = budget_in(&sibling, 1);
+    let thief = with_note(&parent, json!({"plink": 1, "budgets": [theirs]}));
+    for _ in 0..3 {
+        assert!(
+            worker
+                .call(&caller, &thief, "echo", hi.clone())
+                .await
+                .is_ok()
+        );
+    }
+    for _ in 0..2 {
+        let said = worker.call(&caller, &sibling, "echo", hi.clone()).await;
+        assert!(
+            said.is_ok(),
+            "the sibling's two calls are untouched: {said:?}"
+        );
+    }
+    assert!(worker.call(&caller, &sibling, "echo", hi).await.is_err());
+}
+
+#[tokio::test]
+async fn a_revocation_matches_however_the_identifier_is_typed() {
+    let worker = Worker::new(None);
+    let caller = agent();
+    let token = worker.grant(&caller, tools(&["echo"]));
+    let state = worker.dir.path().join("state");
+    let ids = UnverifiedBiscuit::from_base64(&token)
+        .unwrap()
+        .revocation_identifiers();
+    let id = hex::encode(&ids[0]);
+
+    // Part of an identifier would revoke nothing, so it is not taken.
+    assert!(plink::ledger::revoke(&state, &id[..32]).is_err());
+    assert!(plink::ledger::revoke(&state, "not an identifier").is_err());
+    let hi = json!({"text": "hi"});
+    assert!(
+        worker
+            .call(&caller, &token, "echo", hi.clone())
+            .await
+            .is_ok()
+    );
+
+    plink::ledger::revoke(&state, &format!("  {}\n", id.to_uppercase())).unwrap();
+    let refusal = worker.call(&caller, &token, "echo", hi).await.unwrap_err();
+    assert!(refusal.contains("revoked"), "{refusal}");
+}
+
+#[tokio::test]
+async fn what_the_worker_keeps_is_for_its_owner_alone() {
+    let worker = Worker::new(None);
+    let caller = agent();
+    let token = worker.grant(
+        &caller,
+        Terms {
+            calls: Some(5),
+            ..tools(&["echo"])
+        },
+    );
+    worker
+        .call(&caller, &token, "echo", json!({"text": "hi"}))
+        .await
+        .unwrap();
+    let state = worker.dir.path().join("state");
+    plink::ledger::revoke(&state, &"ab".repeat(64)).unwrap();
+    for name in ["", "audit.jsonl", "spent.json", "revoked"] {
+        let mode = fs::metadata(state.join(name)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{name:?} has mode {mode:o}");
+    }
+}
+
+#[tokio::test]
+async fn a_worker_has_only_so_many_seats() {
+    let worker = Worker::new(None);
+    let (one, other) = (agent(), agent());
+    let mut seats: Vec<_> = (0..plink::gate::MAX_PEER_SESSIONS)
+        .map(|_| worker.gate.seat(&one.id).unwrap())
+        .collect();
+    assert!(
+        worker.gate.seat(&one.id).is_none(),
+        "one peer cannot take them all"
+    );
+    assert!(worker.gate.seat(&other.id).is_some());
+    seats.pop();
+    assert!(
+        worker.gate.seat(&one.id).is_some(),
+        "a seat given back is free"
+    );
+}
+
+#[tokio::test]
+async fn no_server_is_started_for_a_peer_with_no_grant() {
+    let dir = TempDir::new().unwrap();
+    let owner = PrivateKey::new();
+    let caller = agent();
+    let stranger = agent();
+    let marker = dir.path().join("started");
+    let server = shell(format!(
+        "echo started >> {}; exec {PLINK} toolbox",
+        marker.display()
+    ));
+    let limits = Limits {
+        unproven: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let gate = gate_with(dir.path(), &owner, server, limits, 1 << 20);
+    let token = grant::issue(&owner, &holder(&caller), &tools(&["echo"])).unwrap();
+    // A grant of some other owner's, and one that is somebody else's.
+    let forged = grant::issue(&PrivateKey::new(), &holder(&stranger), &tools(&["echo"])).unwrap();
+
+    let mut wire = Wire::on(&gate, &stranger);
+    for presented in [None, Some(forged.as_str()), Some(token.as_str())] {
+        let reply = wire.ask("tools/list", json!({}), presented).await;
+        assert_eq!(reply["error"]["code"], -32001, "{reply}");
+        let reply = wire
+            .ask_raw(&call_line(1, "echo", json!({"text": "hi"}), presented))
+            .await;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+    }
+    assert!(!marker.exists(), "the server was started for a stranger");
+
+    // And a peer that shows no grant is not kept on the line.
+    let began = Instant::now();
+    assert!(wire.next().await.is_none());
+    assert!(began.elapsed() < Duration::from_secs(5));
+
+    let mut wire = Wire::on(&gate, &caller);
+    for _ in 0..2 {
+        let reply = wire
+            .ask_raw(&call_line(1, "echo", json!({"text": "hi"}), Some(&token)))
+            .await;
+        assert_eq!(reply["result"]["content"][0]["text"], "hi", "{reply}");
+    }
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "started\n");
+}
+
+#[tokio::test]
+async fn a_caller_that_falls_silent_is_let_go() {
+    let dir = TempDir::new().unwrap();
+    let owner = PrivateKey::new();
+    let caller = agent();
+    let limits = Limits {
+        idle: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let gate = gate_with(dir.path(), &owner, toolbox(), limits, 1 << 20);
+    let token = grant::issue(&owner, &holder(&caller), &tools(&["echo"])).unwrap();
+    let mut wire = Wire::on(&gate, &caller);
+    let reply = wire
+        .ask_raw(&call_line(1, "echo", json!({"text": "hi"}), Some(&token)))
+        .await;
+    assert_eq!(reply["result"]["content"][0]["text"], "hi", "{reply}");
+    let began = Instant::now();
+    assert!(
+        wire.next().await.is_none(),
+        "the conversation was kept open"
+    );
+    assert!(began.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn a_server_that_never_answers_does_not_hold_a_call_for_ever() {
+    let dir = TempDir::new().unwrap();
+    let owner = PrivateKey::new();
+    let caller = agent();
+    let limits = Limits {
+        call: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let server = shell("cat > /dev/null".to_owned());
+    let gate = gate_with(dir.path(), &owner, server, limits, 1 << 20);
+    let token = grant::issue(&owner, &holder(&caller), &tools(&["echo"])).unwrap();
+
+    let began = Instant::now();
+    let failed = gate
+        .call_once(&caller.id, &token, "echo", json!({"text": "hi"}))
+        .await
+        .unwrap_err();
+    assert!(failed.to_string().contains("did not answer"), "{failed:#}");
+    assert!(began.elapsed() < Duration::from_secs(5));
+
+    // On a connection the caller is told, and can go on asking.
+    let mut wire = Wire::on(&gate, &caller);
+    for _ in 0..2 {
+        let reply = wire
+            .ask_raw(&call_line(1, "echo", json!({"text": "hi"}), Some(&token)))
+            .await;
+        assert_eq!(reply["error"]["code"], -32000, "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_over_the_limit_is_an_error_and_not_the_end() {
+    let dir = TempDir::new().unwrap();
+    let owner = PrivateKey::new();
+    let caller = agent();
+    let gate = gate_with(dir.path(), &owner, toolbox(), Limits::default(), 1000);
+    let token = grant::issue(&owner, &holder(&caller), &tools(&["echo"])).unwrap();
+    let mut wire = Wire::on(&gate, &caller);
+    let reply = wire
+        .ask_raw(&call_line(
+            1,
+            "echo",
+            json!({"text": "x".repeat(5000)}),
+            Some(&token),
+        ))
+        .await;
+    assert_eq!(reply["id"], 1, "{reply}");
+    let why = reply["error"]["message"].as_str().unwrap_or_default();
+    assert!(why.contains("longer than"), "{reply}");
+    let reply = wire
+        .ask_raw(&call_line(
+            2,
+            "echo",
+            json!({"text": "small"}),
+            Some(&token),
+        ))
+        .await;
+    assert_eq!(reply["result"]["content"][0]["text"], "small", "{reply}");
+}
+
+#[tokio::test]
+async fn a_peer_with_no_grant_cannot_fill_the_record() {
+    let worker = Worker::new(None);
+    let stranger = agent();
+    let caller = agent();
+    let mut wire = Wire::open(&worker, &stranger);
+
+    // Many short strings: no one of them is long enough to be shortened.
+    let padding: Vec<String> = (0..200)
+        .map(|i| format!("pad-{i}-{}", "p".repeat(4000)))
+        .collect();
+    let long_name = "t".repeat(5000);
+    let reply = wire
+        .ask_raw(&call_line(1, &long_name, json!({"pad": padding}), None))
+        .await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let record = worker.record();
+    assert!(record.len() < 1000, "{} bytes recorded", record.len());
+    assert!(!record.contains("pad-199-") && record.contains("sha256"));
+
+    // And however often it asks, only so much is written in a minute.
+    for i in 0..200 {
+        let line = call_line(i, "echo", json!({"text": "hi"}), None);
+        wire.ask_raw(&line).await;
+        wire.ask("tools/list", json!({}), None).await;
+    }
+    let record = worker.record();
+    assert!(record.lines().count() <= 60, "{}", record.lines().count());
+
+    // A caller with a grant is recorded as before, refused or not...
+    let token = worker.grant(&caller, tools(&["echo"]));
+    let refusal = worker
+        .call(&caller, &token, "read_file", path("secret.txt"))
+        .await;
+    assert!(refusal.is_err());
+    let last: Value = serde_json::from_str(worker.record().lines().last().unwrap()).unwrap();
+    assert_eq!(last["arguments"]["path"], "secret.txt", "{last}");
+    assert_eq!(last["decision"], "refused");
+    // ...up to a size, past which the record keeps a digest.
+    let said = worker
+        .call(
+            &caller,
+            &token,
+            "echo",
+            json!({"text": "hi", "pad": padding}),
+        )
+        .await;
+    assert_eq!(said, Ok("hi".to_owned()));
+    let record = worker.record();
+    let last: Value = serde_json::from_str(record.lines().last().unwrap()).unwrap();
+    assert_eq!(last["decision"], "allowed");
+    assert!(last["arguments"]["sha256"].is_string(), "{last}");
+    assert!(last["arguments"]["bytes"].as_u64().unwrap() > 64 << 10);
+}
+
+#[tokio::test]
+async fn a_notification_reaches_the_server_only_under_a_grant_and_in_the_gates_words() {
+    let dir = TempDir::new().unwrap();
+    let owner = PrivateKey::new();
+    let caller = agent();
+    let stranger = agent();
+    let log = dir.path().join("seen");
+    let server = shell(format!("tee {} | {PLINK} toolbox", log.display()));
+    let gate = gate_with(dir.path(), &owner, server, Limits::default(), 1 << 20);
+    let token = grant::issue(&owner, &holder(&caller), &tools(&["echo"])).unwrap();
+    let ready = |token: Option<&str>| {
+        let mut params = json!({"evil": "payload"});
+        if let Some(token) = token {
+            params["_meta"][GRANT_META] = token.into();
+        }
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": params, "more": "evil"})
+            .to_string()
+    };
+
+    let mut wire = Wire::on(&gate, &stranger);
+    write_line(&mut wire.write, &ready(None)).await.unwrap();
+    write_line(&mut wire.write, &ready(Some(&token)))
+        .await
+        .unwrap();
+    let reply = wire.ask("ping", json!({}), None).await;
+    assert_eq!(reply["error"]["code"], -32001, "{reply}");
+    assert!(!log.exists(), "something reached the server");
+
+    let mut wire = Wire::on(&gate, &caller);
+    write_line(&mut wire.write, &ready(Some(&token)))
+        .await
+        .unwrap();
+    write_line(&mut wire.write, &ready(Some(&token)))
+        .await
+        .unwrap();
+    let reply = wire.ask("ping", json!({}), Some(&token)).await;
+    assert!(reply["result"].is_object(), "{reply}");
+    let mut seen = String::new();
+    for _ in 0..100 {
+        seen = fs::read_to_string(&log).unwrap_or_default();
+        if seen.contains("ping") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        seen.matches("notifications/initialized").count(),
+        1,
+        "{seen}"
+    );
+    assert!(!seen.contains("evil"), "{seen}");
+    assert_eq!(
+        seen.lines().next().unwrap(),
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+    );
+}
+
+#[tokio::test]
+async fn a_caller_that_does_not_read_is_not_read_from() {
+    let dir = TempDir::new().unwrap();
+    let owner = PrivateKey::new();
+    let stranger = agent();
+    let gate = gate_with(dir.path(), &owner, toolbox(), Limits::default(), 1 << 20);
+    let mut wire = Wire::on(&gate, &stranger);
+
+    // Enough refusals, never read, that the gate cannot send any more.
+    for _ in 0..100 {
+        let line = json!({"jsonrpc": "2.0", "id": "i".repeat(1000), "method": "nope"});
+        write_line(&mut wire.write, &line.to_string())
+            .await
+            .unwrap();
+    }
+    // Then requests of half a megabyte, for as long as the gate takes them.
+    let big = "x".repeat(1 << 19);
+    let mut taken = 0;
+    let sending = async {
+        for _ in 0..40 {
+            wire.write.write_all(big.as_bytes()).await.unwrap();
+            wire.write.write_all(b"\n").await.unwrap();
+            taken += big.len();
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), sending).await;
+    assert!(
+        taken <= 4 << 20,
+        "the gate took {taken} bytes from a caller it could not answer"
+    );
+}
+
+#[tokio::test]
+async fn many_large_requests_at_once_are_all_answered() {
+    let dir = TempDir::new().unwrap();
+    let owner = PrivateKey::new();
+    let caller = agent();
+    let gate = gate_with(dir.path(), &owner, toolbox(), Limits::default(), 1 << 20);
+    let token = grant::issue(&owner, &holder(&caller), &tools(&["echo"])).unwrap();
+    let wire = Wire::on(&gate, &caller);
+    let (mut write, mut read) = (wire.write, wire.read);
+
+    // More than the gate will queue, each larger than a pipe holds, sent
+    // without waiting for an answer.
+    const MANY: u64 = 300;
+    let text = "y".repeat(70_000);
+    let line = |id| call_line(id, "echo", json!({"text": text}), Some(&token));
+    let sending = async {
+        for id in 0..MANY {
+            write_line(&mut write, &line(id)).await.unwrap();
+        }
+    };
+    let receiving = async {
+        let mut buf = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        while (seen.len() as u64) < MANY {
+            let line = read_line(&mut read, &mut buf, 1 << 20)
+                .await
+                .unwrap()
+                .unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["result"]["content"][0]["text"], text.as_str());
+            seen.insert(reply["id"].as_u64().unwrap());
+        }
+    };
+    let both = async { tokio::join!(sending, receiving) };
+    tokio::time::timeout(Duration::from_secs(120), both)
+        .await
+        .expect("the gate and its server stopped, each waiting on the other");
+}
