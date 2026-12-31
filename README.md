@@ -81,14 +81,7 @@ More in [`docs/design.md`](docs/design.md), section 9.
 
 ## Install
 
-From source, with Rust 1.91 or later:
-
-```sh
-cargo install --locked --git https://github.com/0xfreak0/plink
-```
-
-No release has been published yet. Once one is, Linux on x86_64 or
-aarch64 can install its binary:
+Linux on x86_64 or aarch64, from a release binary:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/0xfreak0/plink/main/install.sh | sh
@@ -97,8 +90,13 @@ curl -fsSL https://raw.githubusercontent.com/0xfreak0/plink/main/install.sh | sh
 The script checks the download against its SHA-256 and installs to
 `~/.local/bin`. `PLINK_INSTALL_DIR` changes the directory and
 `PLINK_VERSION` picks a release tag. On any other system it builds from
-source with cargo. Until a release exists it fails on Linux with "the
-download failed".
+source with cargo.
+
+From source, with Rust 1.91 or later:
+
+```sh
+cargo install --locked --git https://github.com/0xfreak0/plink
+```
 
 Linux is the tested platform. macOS builds are not tested by hand, and
 Windows is not supported.
