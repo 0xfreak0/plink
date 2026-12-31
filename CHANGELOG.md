@@ -6,6 +6,13 @@ minor version may change commands, flags and stored formats.
 
 ## [Unreleased]
 
+### Fixed
+
+- `plink connect`, turned away by a worker whose allow-list does not name
+  it, always prints its own ID and the `plink allow <ID>` command to run
+  on the worker. When the worker closed the connection early, it printed
+  only the error.
+
 ## [0.1.2] - 2026-12-31
 
 ### Added
