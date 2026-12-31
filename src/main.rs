@@ -72,11 +72,12 @@ enum Command {
     /// Make, narrow, hand on, read and revoke grants.
     #[command(subcommand)]
     Grant(GrantCommand),
-    /// Join standard input and output to a task's socket. For a worker's
-    /// model, as its MCP server: `plink attach "$PLINK_MCP_SOCKET"`.
+    /// Join standard input and output to a task's line back to the gate.
+    /// For a worker's model, as its MCP server:
+    /// `plink attach "$PLINK_MCP_SOCKET"`.
     Attach {
-        /// The socket named by PLINK_MCP_SOCKET.
-        socket: PathBuf,
+        /// What PLINK_MCP_SOCKET holds.
+        line: PathBuf,
     },
     /// A sample MCP server with `echo` and, given a directory, `read_file`.
     Toolbox {
@@ -892,6 +893,7 @@ async fn serve(args: Serve, share: Option<(String, Limits)>) -> Result<()> {
         read: args.brain_read,
         write: args.brain_write,
         unsandboxed: args.brain_unsandboxed,
+        landlock_at_most: None,
     };
     let sandbox = if args.brain.is_some() {
         if sandbox.unsandboxed {
@@ -1331,12 +1333,13 @@ async fn connect_command(args: Connect) -> Result<()> {
     done
 }
 
-async fn attach(socket: &Path) -> Result<()> {
-    let stream = tokio::net::UnixStream::connect(socket)
+async fn attach(line: &Path) -> Result<()> {
+    let (mut read, mut write) = plink::line::connect(line)
         .await
-        .with_context(|| socket.display().to_string())?;
-    let (mut read, mut write) = stream.into_split();
-    let up = async {
+        .with_context(|| line.display().to_string())?;
+    // The far side is told there is no more by the end that writes being
+    // let go, so this takes it.
+    let up = async move {
         tokio::io::copy(&mut tokio::io::stdin(), &mut write).await?;
         tokio::io::AsyncWriteExt::shutdown(&mut write).await
     };
@@ -1375,7 +1378,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Connect(args) => connect_command(args).await?,
         Command::Grant(command) => grant_command(command)?,
-        Command::Attach { socket } => attach(&socket).await?,
+        Command::Attach { line } => attach(&line).await?,
         Command::Mailbox { store } => {
             let tools = Mailbox::new(store)?;
             server::serve(

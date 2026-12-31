@@ -56,6 +56,11 @@ minor version may change commands, flags and stored formats.
   owner only.
 - The model's standard error goes to the worker's log, bounded, in place
   of the worker's terminal.
+- On Linux, `PLINK_MCP_SOCKET` names a directory of named pipes in place
+  of a socket. `plink attach "$PLINK_MCP_SOCKET"` works as before. A task
+  has at most 16 conversations open at once.
+- A confined model can no longer write to the parent of its working
+  directory.
 
 ### Fixed
 
@@ -65,6 +70,11 @@ read or do what its grant did not allow.
 - A model could replace its `out/` directory with a symlink and have the
   worker return files from any directory the worker could read.
 - A model inherited the worker's terminal.
+- On a kernel older than Linux 7.1, a confined model could connect to any
+  Unix socket the user's file permissions allowed, such as the session
+  bus, an ssh-agent or Docker's socket, and before Linux 6.12 to abstract
+  sockets as well. It is now refused every Unix socket it could give an
+  address to.
 - A grant holder could charge, more than once per call, a budget declared
   by another holder's block.
 - A tool argument named `content` that was not a list of MCP content

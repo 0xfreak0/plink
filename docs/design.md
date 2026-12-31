@@ -477,7 +477,14 @@ One binary, about 7,200 lines, and 4,300 of tests.
     environment of four plain variables and what is named, an empty
     directory, Landlock for which files can be opened, a seccomp filter
     for the calls that change a file by name without opening it, and a
-    process group that is killed when the task ends. Without Landlock a
+    process group that is killed when the task ends. Landlock holds the
+    model to the Unix sockets in its own directory only from Linux 7.1.
+    Before that a filter cannot do it either, since it cannot read the
+    address a socket is connected to; so there the filter refuses the
+    model every Unix socket that can be given an address. The model's
+    line back to the gate is therefore named pipes, which are files and
+    need no socket, and not a descriptor handed down, which Node and
+    Python close before they start anything. Without Landlock a
     worker with a model refuses to start unless told
     `--brain-unsandboxed`. The network is left open, because the model
     has to reach its provider; so what the model can read, it can send.

@@ -23,7 +23,6 @@ use biscuit_auth::PublicKey;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::UnixListener;
 use tokio::process::{Child, ChildStderr, Command};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
@@ -1554,8 +1553,8 @@ fn log_model(stderr: ChildStderr) {
 }
 
 /// Runs the worker's model on one task: the prompt on its standard input,
-/// its answer on its standard output, and `PLINK_MCP_SOCKET` naming a
-/// socket that speaks MCP and leads back to the gate.
+/// its answer on its standard output, and `PLINK_MCP_SOCKET` naming its
+/// line back to the gate, which `plink attach` speaks MCP over.
 ///
 /// The model starts in an empty directory of its own. What the caller
 /// attached is in `in/`, named by the gate; what the model leaves in
@@ -1570,8 +1569,7 @@ async fn brain_run(
     events: &mpsc::Sender<Event>,
 ) -> Result<Vec<Value>> {
     let scratch = Scratch::new()?;
-    let socket = scratch.0.join("mcp.sock");
-    let listener = UnixListener::bind(&socket)?;
+    let mut line = crate::line::Listener::bind(&scratch.0.join("mcp"))?;
     let work = scratch.0.join("work");
     std::fs::create_dir_all(work.join("in"))?;
     std::fs::create_dir(work.join("out"))?;
@@ -1597,14 +1595,14 @@ async fn brain_run(
     let (program, args) = command.split_first().context("no brain command")?;
     let mut command = sandbox.command(program, args, &work);
     command
-        .env("PLINK_MCP_SOCKET", &socket)
+        .env("PLINK_MCP_SOCKET", line.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Dropped when the task ends, however it ends, taking with it
     // whatever the model started.
     let mut running = sandbox
-        .spawn(command, &scratch.0)
+        .spawn(command, &work, Some(&scratch.0.join("mcp")))
         .with_context(|| format!("starting {program}"))?;
     let child = &mut running.child;
     let mut stdin = child.stdin.take().context("the model has no stdin")?;
@@ -1621,9 +1619,8 @@ async fn brain_run(
 
     let accept = async {
         let mut conn = 0;
-        while let Ok((stream, _)) = listener.accept().await {
+        while let Ok((read, mut write)) = line.accept().await {
             conn += 1;
-            let (read, mut write) = stream.into_split();
             let (tx, mut answers) = mpsc::channel::<String>(64);
             if events
                 .send(Event::BrainOpen { task, conn, tx })
@@ -1675,6 +1672,6 @@ async fn brain_run(
         done = timeout(limit, work) => {
             done.map_err(|_| anyhow!("the worker's model took longer than {limit:?}"))?
         }
-        () = accept => Err(anyhow!("the task's socket closed")),
+        () = accept => Err(anyhow!("the task's line to the gate closed")),
     }
 }
