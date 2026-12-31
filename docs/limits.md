@@ -162,7 +162,11 @@
   scripts in place of the model.
 - The server behind the gate is started once per conversation, when the
   first request of that conversation is allowed.
-- Linux is the tested platform. Other Unix systems are expected to build;
-  the model's sandbox exists on Linux only. Windows is not supported.
+- Linux is the tested platform. The model's sandbox exists on Linux only.
+  Windows is not supported.
+- macOS: plink builds in CI (`macos-latest`). One unit test fails there:
+  the sample toolbox refuses `notes.txt` in its served directory with "no
+  such file in the served directory". The integration tests stop at that
+  failure and have not run on macOS. The CI job does not block merges.
 - `chrono`, a dependency of the OAuth library, is unmaintained
   (RUSTSEC-2026-0543). No vulnerability is known in it.
