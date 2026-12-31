@@ -6,6 +6,11 @@ minor version may change commands, flags and stored formats.
 
 ## [Unreleased]
 
+### Added
+
+- `--out FILE` on `door key new`, `door pair` and `door add` writes the
+  new key or pairing code to a file with mode 0600 and prints nothing.
+
 ### Changed
 
 - The README is shortened. Its reference sections moved to

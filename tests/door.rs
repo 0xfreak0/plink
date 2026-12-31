@@ -2405,3 +2405,116 @@ async fn small_points_of_http_are_kept() {
         StatusCode::OK
     );
 }
+
+#[test]
+fn a_new_key_or_code_can_go_to_a_file_and_not_the_terminal() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = TempDir::new().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let door = path("door");
+    let run = |args: &[&str]| Command::new(PLINK).args(args).output().unwrap();
+    // What the file holds, once it is seen to be the owner's alone.
+    let kept = |name: &str| {
+        let mode = fs::metadata(path(name)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{name}");
+        fs::read_to_string(path(name)).unwrap().trim().to_owned()
+    };
+    let keys = || plink(&["door", "key", "list", "--dir", &door]);
+
+    let (out, printed) = (
+        path("claude.key"),
+        plink(&["door", "key", "new", "muse", "--dir", &door]),
+    );
+    let made = run(&[
+        "door", "key", "new", "claude", "--dir", &door, "--out", &out,
+    ]);
+    assert!(made.status.success() && made.stdout.is_empty(), "{made:?}");
+    // A key like the printed one, and nothing of it on either stream.
+    let key = kept("claude.key");
+    assert!(
+        key.starts_with("plink_") && key.len() == printed.len(),
+        "{key}"
+    );
+    assert!(!String::from_utf8_lossy(&made.stderr).contains(&key));
+
+    // A file that exists is left as it was, and no key is made for it.
+    fs::write(path("taken"), "mine").unwrap();
+    symlink(path("elsewhere"), path("link")).unwrap();
+    for taken in ["taken", "link"] {
+        let refused = run(&[
+            "door",
+            "key",
+            "new",
+            "gemini",
+            "--dir",
+            &door,
+            "--out",
+            &path(taken),
+        ]);
+        assert!(
+            !refused.status.success() && refused.stdout.is_empty(),
+            "{taken}"
+        );
+    }
+    assert_eq!(fs::read_to_string(path("taken")).unwrap(), "mine");
+    assert!(!Path::new(&path("elsewhere")).exists());
+    assert_eq!(keys(), "muse\nclaude");
+    // A command that fails after the file is made leaves no file.
+    let twice = run(&[
+        "door",
+        "key",
+        "new",
+        "claude",
+        "--dir",
+        &door,
+        "--out",
+        &path("again"),
+    ]);
+    assert!(!twice.status.success() && !Path::new(&path("again")).exists());
+
+    // The same for a pairing code, and for `door add` either way.
+    let paired = run(&[
+        "door",
+        "pair",
+        "gemini",
+        "--dir",
+        &door,
+        "--out",
+        &path("gemini.code"),
+    ]);
+    assert!(
+        paired.status.success() && paired.stdout.is_empty(),
+        "{paired:?}"
+    );
+    assert_eq!(kept("gemini.code").split('-').count(), 4);
+    plink(&["grant", "keygen", "--out", &path("owner.key")]);
+    let worker = plink(&["id", "--dir", &path("worker")]);
+    for (label, oauth, starts) in [("grok", false, "plink_"), ("mistral", true, "")] {
+        let (file, owner) = (path(label), path("owner.key"));
+        let mut args = vec![
+            "door",
+            "add",
+            label,
+            &worker,
+            "--dir",
+            &door,
+            "--owner-key",
+            &owner,
+            "--tool",
+            "echo",
+            "--out",
+            &file,
+        ];
+        args.extend(oauth.then_some("--oauth"));
+        let added = run(&args);
+        assert!(
+            added.status.success() && added.stdout.is_empty(),
+            "{added:?}"
+        );
+        let secret = kept(label);
+        assert!(secret.starts_with(starts) && !secret.is_empty(), "{secret}");
+        assert!(!String::from_utf8_lossy(&added.stderr).contains(&secret));
+    }
+    assert_eq!(keys(), "muse\nclaude\ngrok");
+}
