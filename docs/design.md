@@ -443,7 +443,7 @@ building, and it is a narrower case than the earlier note made.
 
 ## 10. What is built
 
-One binary, about 6,500 lines, and 3,500 of tests.
+One binary, about 7,100 lines, and 4,100 of tests.
 
 1. `serve` and `connect` over iroh 1.7 with post-quantum required, no
    n0 lookup unless asked for, a relay given by address, an allow-list
@@ -482,6 +482,10 @@ One binary, about 6,500 lines, and 3,500 of tests.
     `--brain-unsandboxed`. The network is left open, because the model
     has to reach its provider; so what the model can read, it can send.
     Nothing bounds memory or processor time.
+11. At the door, a grant per label, so that two assistants do not hold
+    the same authority; a label's invite names its worker, so one door
+    serves several. Both records carry the grant's identifier. A source
+    the door has never let in is made to wait after wrong credentials.
 
 How far each has been run:
 
@@ -507,6 +511,15 @@ How far each has been run:
 - Files with a task: by automated tests, over iroh between processes
   on one machine, with a shell script standing in for a model that
   makes pictures. No model that makes pictures has been tried.
+- Grants per label and waiting after wrong keys: by automated tests on
+  loopback, one of them through the command line and over iroh, with
+  the owner revoking one assistant's grant at the worker. The waiting
+  was also run once by hand behind Caddy 2.11.9 over TLS with Caddy's
+  own certificate, on one machine: six wrong keys were answered 401,
+  the seventh and then the right key 429, and after the wait the right
+  key was let in. The client had written an `X-Forwarded-For` of its
+  own, and Caddy replaced it. This is the only time a TLS proxy has
+  been in front of the door.
 - The door's OAuth: by automated tests that play a client and several
   attackers over HTTP, and once by hand with the MCP TypeScript SDK's
   client (1.32.3), which was refused, found the metadata, registered,
@@ -515,7 +528,7 @@ How far each has been run:
   and did not start a new sign-in.
 - Not at all: two machines, any NAT, a real model as the worker's
   brain, a stock MCP client driving `plink connect`, a hosted assistant
-  at the door, a TLS proxy in front of it.
+  at the door, a proxy with a certificate a browser trusts.
 
 Tests, by scenario:
 
@@ -632,6 +645,43 @@ a home router that is not Linux's, and a carrier-grade NAT.
    Step-up scopes: there is one scope, and what a token may do is its
    grant. Reuse of a spent refresh token does not revoke the rest of
    that client's tokens.
+
+7. **The door keeps a grant per label, and the worker is still what
+   checks it.** An assistant has no key of its own, so a grant cannot
+   be made out to it: every grant at the door is held by the door's
+   key. What tells Claude from Gemini is which of those grants the door
+   presents, and that choice is the door's alone. So there are two ways
+   to run it, and the documents say which gives what:
+
+   - The door holds one wide grant and narrower copies per label
+     (`plink grant narrow` needs no key). A door that is taken over
+     holds the wide one.
+   - The owner issues each label its own grant and the door holds
+     nothing else. A door that is taken over holds the sum of its
+     labels and no more, and the owner can cancel one label at the
+     worker by its identifier.
+
+   Naming the assistant inside the grant was considered and left out:
+   the identifier Biscuit already gives each block is in both records,
+   and a name would be one more thing the grant vocabulary has to
+   carry.
+
+8. **Wrong credentials make a stranger wait, and only a stranger.**
+   A wait that still looks at what is presented limits nothing, since
+   the guess was tried. A wait that looks at nothing shuts out the
+   right key too. The two cannot be had together, so the question is
+   whom it is safe to shut out. A hosted assistant comes from
+   addresses it shares with every other user of that vendor; shutting
+   out an address after wrong guesses would let any of them lock the
+   owner's assistant out. So an address that has once presented a good
+   credential is never made to wait, and everyone else gets five tries
+   and then doubling waits.
+
+   This is tidiness more than defence. Every credential but the
+   pairing code is 256 random bits, and the pairing code is 80 bits
+   for ten minutes; none can be guessed at any rate the door can
+   serve. What the waiting does bound is how fast a stranger can try
+   and how fast the record grows.
 
 ## Sources
 
