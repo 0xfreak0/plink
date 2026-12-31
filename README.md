@@ -115,7 +115,9 @@ From source, with Rust 1.91 or later:
 cargo install --locked --git https://github.com/0xfreak0/plink
 ```
 
-Linux is the tested platform. Windows is not supported.
+Linux is the tested platform. On macOS plink builds, but one unit test
+fails there and the integration tests have not run; see
+[docs/limits.md](docs/limits.md). Windows is not supported.
 
 ## Documentation
 
