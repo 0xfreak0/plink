@@ -1,0 +1,12 @@
+# /etc/caddy/Caddyfile. Caddy gets and renews the certificates.
+
+# The door. Caddy sets X-Forwarded-For to the address it saw, which the
+# door counts wrong keys by.
+door.example.com {
+	reverse_proxy 127.0.0.1:8787
+}
+
+# The relay, if you run one. Remove this block if you do not.
+relay.example.com {
+	reverse_proxy 127.0.0.1:3340
+}

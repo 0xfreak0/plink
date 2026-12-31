@@ -23,7 +23,7 @@ use plink::mailbox::Mailbox;
 use plink::net::{self, Allow, Reach};
 use plink::post::{self, Done};
 use plink::toolbox::Toolbox;
-use plink::{connect, ledger, server};
+use plink::{connect, ledger, server, split_invite};
 use serde_json::{Value, json};
 
 /// MCP between agents, every call checked against a grant.
@@ -118,17 +118,19 @@ enum Command {
 #[derive(Subcommand)]
 enum DoorCommand {
     /// Serve MCP over plain HTTP on a local address, for a reverse proxy
-    /// that terminates TLS, and carry each request to one worker under
-    /// the door's own grant.
+    /// that terminates TLS, and carry each request to a worker under the
+    /// grant of the label that sent it.
     Run {
-        /// The worker's ticket, an invite, or its endpoint ID when a relay
-        /// or lookup can find it.
-        worker: String,
+        /// The worker for labels whose own grant names none: its ticket,
+        /// an invite, or its endpoint ID when a relay or lookup can find
+        /// it. Not needed when every label has an invite of its own.
+        worker: Option<String>,
         #[command(flatten)]
         home: Home,
         #[command(flatten)]
         reach: ReachArgs,
-        /// The door's grant on the worker, as a file. Not needed with an invite.
+        /// The grant for labels that have none of their own, as a file.
+        /// Without it, such a label is refused. Not needed with an invite.
         #[arg(long)]
         grant: Option<PathBuf>,
         /// The local address to serve HTTP on.
@@ -158,6 +160,10 @@ enum DoorCommand {
         label: String,
         #[command(flatten)]
         home: Home,
+        /// A grant or an invite for this label alone, as a file. See
+        /// `door grant`.
+        #[arg(long)]
+        grant: Option<PathBuf>,
     },
     /// Take away everything an assistant got by pairing under this label.
     /// It is refused from the next request on.
@@ -172,6 +178,54 @@ enum DoorCommand {
         #[command(flatten)]
         home: Home,
     },
+    /// Give a label a grant of its own, in place of the door's, so that
+    /// two assistants do not hold the same authority. FILE is a grant
+    /// issued or narrowed to the door's ID, or an invite, which also
+    /// names the worker. It takes effect on the label's next request.
+    /// Without FILE, the label's own grant is taken away.
+    Grant {
+        label: String,
+        file: Option<PathBuf>,
+        #[command(flatten)]
+        home: Home,
+    },
+    /// List every label: how it gets in, and the identifier of its own
+    /// grant, as the worker's record and `plink grant revoke` name it.
+    List {
+        #[command(flatten)]
+        home: Home,
+    },
+    /// Let one assistant in, in one step: sign it a grant of its own on
+    /// one worker, keep that under LABEL, and print its bearer key or,
+    /// with --oauth, a pairing code. Needs the owner's key, so run it
+    /// where that is. Name each tool with --tool. Unless told otherwise
+    /// the grant lasts 30 days, allows 1000 calls of at most 4 MB each,
+    /// and cannot be handed on.
+    Add {
+        label: String,
+        /// The worker: its ticket, or its endpoint ID when a relay or
+        /// lookup can find it. The grant is for this worker alone.
+        #[arg(value_name = "WORKER")]
+        at: String,
+        #[command(flatten)]
+        home: Home,
+        /// The owner's key file.
+        #[arg(long)]
+        owner_key: PathBuf,
+        /// For an assistant that signs in with OAuth: print a pairing
+        /// code in place of a bearer key.
+        #[arg(long)]
+        oauth: bool,
+        #[command(flatten)]
+        limits: Limits,
+    },
+    /// Shut one assistant out, in one step: its key, what it got by
+    /// pairing, and its grant. It is refused from its next request.
+    Remove {
+        label: String,
+        #[command(flatten)]
+        home: Home,
+    },
 }
 
 #[derive(Subcommand)]
@@ -182,6 +236,10 @@ enum DoorKeyCommand {
         label: String,
         #[command(flatten)]
         home: Home,
+        /// A grant or an invite for this label alone, as a file. See
+        /// `door grant`.
+        #[arg(long)]
+        grant: Option<PathBuf>,
     },
     /// List the labels of the keys on file.
     List {
@@ -994,11 +1052,6 @@ async fn letter_command(command: LetterCommand) -> Result<()> {
     done
 }
 
-/// An invite is a ticket and a grant in one line: `plink:TICKET#GRANT`.
-fn split_invite(text: &str) -> Option<(&str, &str)> {
-    text.strip_prefix("plink:")?.split_once('#')
-}
-
 /// The worker to dial and the grant to present, from a ticket and a grant
 /// file or from an invite that holds both.
 fn worker_and_grant<'a>(worker: &'a str, grant: Option<&Path>) -> Result<(&'a str, String)> {
@@ -1013,17 +1066,103 @@ fn worker_and_grant<'a>(worker: &'a str, grant: Option<&Path>) -> Result<(&'a st
     }
 }
 
+/// Keeps the grant in `file` as `label`'s own at the door in `dir`.
+fn door_grant(dir: &Path, label: &str, file: &Path) -> Result<()> {
+    let door = net::secret_key(dir)?.public().to_string();
+    door::set_grant(dir, label, &read_grant(file)?, &door)
+}
+
 async fn door_command(command: DoorCommand) -> Result<()> {
     let (worker, home, reach, grant, listen, allow_origin, timeout, public_url) = match command {
-        DoorCommand::Pair { label, home } => {
+        DoorCommand::Pair { label, home, grant } => {
             existing_home(&home, "a door")?;
+            // The grant first: a code is not printed for a label whose
+            // grant was refused.
+            if let Some(file) = grant {
+                door_grant(&home.dir, &label, &file)?;
+            }
             println!("{}", plink::oauth::pair(&home.dir, &label)?);
             return Ok(());
         }
         DoorCommand::Unpair { label, home } => {
             existing_home(&home, "a door")?;
-            let gone = plink::oauth::unpair(&home.dir, &label)?;
+            let gone = door::unpair(&home.dir, &label)?;
             anyhow::ensure!(gone > 0, "nothing is paired as {label}");
+            return Ok(());
+        }
+        DoorCommand::Grant { label, file, home } => {
+            existing_home(&home, "a door")?;
+            match file {
+                Some(file) => door_grant(&home.dir, &label, &file)?,
+                None => anyhow::ensure!(
+                    door::clear_grant(&home.dir, &label)?,
+                    "{label} has no grant of its own"
+                ),
+            }
+            return Ok(());
+        }
+        DoorCommand::Add {
+            label,
+            at: worker,
+            home,
+            owner_key: key,
+            oauth,
+            limits,
+        } => {
+            anyhow::ensure!(!limits.tool.is_empty(), "name at least one --tool");
+            anyhow::ensure!(
+                limits.worker.is_none(),
+                "the grant is for the worker named after the label"
+            );
+            let mut terms = limits.terms()?;
+            terms.worker = Some(net::target(&worker, &Reach::default())?.id.to_string());
+            let month = Duration::from_secs(30 * 24 * 3600);
+            terms.expires.get_or_insert(SystemTime::now() + month);
+            terms.calls.get_or_insert(1000);
+            terms.max_bytes.get_or_insert(4 << 20);
+            terms.max_handoffs.get_or_insert(0);
+            let door = net::secret_key(&home.dir)?.public().to_string();
+            let token = grant::issue(&owner_key(&key)?, &holder(&door)?, &terms)?;
+            let invite = format!("plink:{worker}#{token}");
+            // The key before the grant: a label that already has a key
+            // is refused, and keeps the grant it had.
+            let secret = if oauth {
+                None
+            } else {
+                Some(door::new_key(&home.dir, &label)?)
+            };
+            door::set_grant(&home.dir, &label, &invite, &door)?;
+            let secret = match secret {
+                Some(key) => key,
+                None => plink::oauth::pair(&home.dir, &label)?,
+            };
+            let id = grant::ids(&token)?.pop().unwrap_or_default();
+            eprintln!("plink: {label} acts under grant {id}");
+            println!("{secret}");
+            return Ok(());
+        }
+        DoorCommand::Remove { label, home } => {
+            existing_home(&home, "a door")?;
+            if let Some(id) = door::remove(&home.dir, &label)? {
+                eprintln!(
+                    "plink: {label} is out. To cancel its grant at the worker too: \
+                     plink grant revoke {id} --dir <worker dir>"
+                );
+            }
+            return Ok(());
+        }
+        DoorCommand::List { home } => {
+            for agent in door::agents(&home.dir)? {
+                let way = match (agent.key, agent.paired) {
+                    (true, true) => "key,oauth",
+                    (true, false) => "key",
+                    (false, true) => "oauth",
+                    (false, false) => "-",
+                };
+                let grant = agent.grant.as_deref().unwrap_or("the door's");
+                let worker = agent.worker.as_deref().unwrap_or("the door's");
+                println!("{}\t{way}\t{grant}\t{worker}", agent.label);
+            }
             return Ok(());
         }
         DoorCommand::Paired { home } => {
@@ -1032,10 +1171,23 @@ async fn door_command(command: DoorCommand) -> Result<()> {
             }
             return Ok(());
         }
-        DoorCommand::Key(DoorKeyCommand::New { label, home }) => {
-            // Made here if need be: this is the first command a door is given.
-            net::secret_key(&home.dir)?;
-            println!("{}", door::new_key(&home.dir, &label)?);
+        DoorCommand::Key(DoorKeyCommand::New { label, home, grant }) => {
+            // Checked before the key is made and kept after, so that a
+            // refused grant leaves no key, and a label that already has
+            // a key keeps the grant it had.
+            // The file is read once, so that it can be a pipe.
+            // The door's key is made here if need be: this is the first
+            // command a door is given.
+            let door = net::secret_key(&home.dir)?.public().to_string();
+            let text = grant.as_deref().map(read_grant).transpose()?;
+            if let Some(text) = &text {
+                door::check_grant(text, &door)?;
+            }
+            let key = door::new_key(&home.dir, &label)?;
+            if let Some(text) = &text {
+                door::set_grant(&home.dir, &label, text, &door)?;
+            }
+            println!("{key}");
             return Ok(());
         }
         DoorCommand::Key(DoorKeyCommand::List { home }) => {
@@ -1070,15 +1222,28 @@ async fn door_command(command: DoorCommand) -> Result<()> {
     };
     let max_result = reach.max_result();
     let reach = reach.reach();
-    let (worker, grant) = worker_and_grant(&worker, grant.as_deref())?;
-    let addr = net::target(worker, &reach)?;
+    // What labels with no grant, or no worker, of their own fall back on.
+    let (worker, grant) = match (worker.as_deref(), grant.as_deref()) {
+        (None, None) => (None, None),
+        (None, Some(_)) => bail!("a grant needs a worker to present it to"),
+        (Some(worker), grant) => match (split_invite(worker), grant) {
+            (Some(_), Some(_)) => bail!("an invite already holds its grant"),
+            (Some((ticket, grant)), None) => (Some(ticket.to_owned()), Some(grant.to_owned())),
+            (None, Some(grant)) => (Some(worker.to_owned()), Some(read_grant(grant)?)),
+            (None, None) => (Some(worker.to_owned()), None),
+        },
+    };
+    if let Some(worker) = &worker {
+        net::target(worker, &reach)?;
+    }
     let endpoint = net::endpoint(net::secret_key(&home.dir)?, &reach, false).await?;
     let dial: Dial = {
         let endpoint = endpoint.clone();
-        std::sync::Arc::new(move || {
-            let (endpoint, addr) = (endpoint.clone(), addr.clone());
+        std::sync::Arc::new(move |worker: &str| {
+            let endpoint = endpoint.clone();
+            let addr = net::target(worker, &reach);
             Box::pin(async move {
-                let (conn, send, recv) = net::dial(&endpoint, addr).await?;
+                let (conn, send, recv) = net::dial(&endpoint, addr?).await?;
                 Ok(Wire {
                     read: Box::new(recv),
                     write: Box::new(send),
@@ -1089,6 +1254,7 @@ async fn door_command(command: DoorCommand) -> Result<()> {
     };
     let config = door::Config {
         dir: home.dir,
+        worker,
         grant,
         origins: allow_origin,
         timeout: Duration::from_secs(timeout),

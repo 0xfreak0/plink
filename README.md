@@ -44,7 +44,8 @@ anything of value.**
 - **Mailbox.** Sealed letters let a caller leave a task for a worker that
   is offline and collect the answer later.
 - **HTTP door.** An MCP-over-HTTP endpoint for hosted assistants that
-  cannot run plink, authenticated by bearer key or OAuth.
+  cannot run plink, authenticated by bearer key or OAuth, each assistant
+  under a grant of its own.
 - **Transport options.** Direct, self-hosted relay, relay-only, mDNS on
   the LAN, or n0's public relays.
 - **Post-quantum key exchange.** Every connection requires X25519MLKEM768.
@@ -335,6 +336,89 @@ the assistant the address `https://door.example.com/mcp` and the bearer
 key. `plink door key remove muse --dir door` blocks that key from the next
 request.
 
+### A grant per assistant
+
+Each assistant gets in under a label (`muse`, `claude`, `gemini`). A label
+acts under the grant given to `door run` unless it has one of its own:
+
+```sh
+plink grant issue --key owner.key --to <door id> --worker <worker id> \
+    --tool read_file --calls 50 > gemini.grant
+plink door key new claude --dir door --grant claude.grant   # a key, with its own grant
+plink door pair gemini --dir door --grant gemini.grant      # the same for OAuth
+```
+
+Every `plink door` command below takes `--dir door` as well. Those that
+change a door refuse a directory that holds none, except `door add` and
+`door key new`, which make the door's key if it has none.
+
+| Command | Effect |
+|---|---|
+| `plink door grant <label> <file>` | Sets or replaces the label's grant, from its next request |
+| `plink door grant <label>` | Removes it. The label falls back to the door's grant |
+| `plink door list` | Lists each label, how it gets in (`key`, `oauth`), the identifier of its grant, and its worker |
+| `plink door add <label> <worker> --owner-key <file> --tool <name>` | Signs a grant for that worker, stores it under the label, and prints a bearer key, or a pairing code with `--oauth`. Defaults: 30 days, 1000 calls, 4 MB a call, no handing on |
+| `plink door remove <label>` | Removes the label's key, pairing and grant, and prints the grant's identifier |
+
+Setting up a door that stays on, with systemd units, a Caddyfile and
+steps for each assistant: [`docs/deploy.md`](docs/deploy.md).
+
+- `<file>` holds a grant issued or narrowed to the door's ID, or an
+  invite, which also names the worker. A grant held by another key is
+  refused when it is set.
+- `plink door run` without `--grant` refuses every label that has no
+  grant of its own. Without a worker argument, every label needs an
+  invite.
+- With invites, one door serves several workers. A label reaches one
+  worker; an assistant that should reach two needs two labels.
+- `door key remove` and `door unpair` delete the label's grant once the
+  label has no key and no pairing left.
+- To cancel one assistant at the worker, whatever the door does:
+  `plink grant revoke <identifier> --dir <worker dir>`, with the
+  identifier from `plink door list`.
+
+The worker checks the grant on every call. The door only chooses which
+grant to present. A door that holds a wide grant is therefore trusted to
+keep its labels apart. To make the door unable to exceed any assistant's
+authority, issue each label's grant from the owner key and give the door
+no other.
+
+### Records
+
+| File | An entry holds |
+|---|---|
+| `<door dir>/asked.jsonl` | Per tool call: `key` (the label), `by` (`key` or `oauth`), `client` (the OAuth client, when `by` is `oauth`), `grant` (identifier), the tool and its arguments. Per refusal: `refused`, with `from` and `failures` when the proxy named the source |
+| `<worker dir>/audit.jsonl` | Per call: `peer` (the door's ID), `grant` (identifiers), the tool, its arguments and the decision |
+
+The worker sees the door's key, not the assistant. The `grant` identifier
+is the same in both files, so a label with its own grant can be followed
+from one to the other. Labels that share the door's grant cannot be told
+apart in the worker's record.
+
+### Wrong keys
+
+The door counts wrong bearer keys, access tokens, pairing codes and
+client secrets per source address. The source is the last address in
+`X-Forwarded-For`, which the proxy sets. A proxy that passes on what the
+client wrote there, without adding the address it saw, lets a client
+choose its own source.
+
+- Five wrong tries are free. The sixth makes the source wait 1 second,
+  and each further one doubles the wait, up to 5 minutes.
+- While a source waits, any request from it that presents a credential
+  gets `429` and is not examined, a valid key included.
+- A source that has presented a valid credential is never made to wait.
+  A hosted assistant comes from its vendor's addresses, shared with the
+  vendor's other users; without this rule any of them could lock yours
+  out by guessing.
+- A request with no credential is not counted.
+- Wrong tries go to `asked.jsonl`, one line a second at most, with a
+  count of those not written.
+
+This limits what an unknown source can try and how fast the record
+grows. It is not what protects the keys: a bearer key, an access token
+and a client secret are 256 random bits, a pairing code 80.
+
 ### OAuth
 
 For assistants that require OAuth and do not accept a bearer key, give
@@ -393,7 +477,7 @@ Security differences from two agents that both run plink:
 - An OAuth access token is also a shared secret. It lasts one hour and is
   renewed with a single-use refresh token.
 
-Keep the door's grant narrow.
+Keep each grant narrow.
 
 ## Reaching a worker
 
@@ -429,7 +513,8 @@ Testing:
 - The door has not been used with a hosted assistant. It was driven by the
   MCP Inspector command line (2.20.0) and by `curl`, and its OAuth by the
   MCP TypeScript SDK's client (1.32.3), all over loopback with no proxy in
-  front.
+  front. A proxy was in front once: Caddy, with its own certificate, on
+  the same machine, driven by `curl`.
 
 Door:
 
@@ -441,24 +526,43 @@ Door:
   that run in a browser page.
 - Authorization codes are held in memory. A sign-in in progress when the
   door restarts must be started again. Tokens survive a restart.
-- Wrong pairing codes are not counted or rate-limited. A code is 80
-  random bits and lasts ten minutes.
-- Every bearer key and every paired assistant acts under the door's one
-  grant.
 - A request gets one JSON answer. Progress notices from a tool are
   dropped.
-- Wrong keys are not counted or rate-limited.
-- One door leads to one worker.
 - Client registration is open, limited to 20 a minute and 64 clients in
   all. Someone who keeps registering can stop new clients from
   registering for as long as they continue. Clients already registered or
   paired are not affected.
 - A refresh token used twice ends that sign-in. A client that retries a
   refresh after a lost answer has to sign in again.
-- A bearer key and a pairing with the same label are separate. Removing
-  one leaves the other working.
+- A bearer key and a pairing with the same label share the label's grant
+  and are otherwise separate: each has its own conversation with the
+  worker, and `door key remove` or `door unpair` leaves the other
+  working. `door remove` takes both.
 - The approval page has not been tried in a browser. The tests post the
   form the way a browser is specified to.
+- The door chooses which grant to present for a label; the worker cannot
+  check that choice. Labels are kept apart by the worker only when the
+  door holds nothing but each label's own grant.
+- A label reaches one worker.
+- Waiting after wrong keys:
+  - does not slow someone guessing from an address a let-in assistant
+    also uses;
+  - does nothing when no proxy names the source;
+  - is kept in memory, so a restart forgets which sources were let in,
+    and until an assistant is let in again a stranger at its address
+    can make it wait;
+  - counts one IPv6 /64 network as one source, and someone with a
+    larger block has many.
+- Grants per label were run by automated tests only.
+- The setup in `docs/deploy.md` was rehearsed once on one machine with
+  loopback addresses. Its unit files have not run under systemd, and
+  nothing in it has run on a server with a public address.
+- Waiting after wrong keys was run by automated tests, where the test
+  wrote the source address, and once by hand behind Caddy 2.11.9 with
+  its own certificate, on one machine. Caddy replaced an
+  `X-Forwarded-For` the client had written with the address it saw. No
+  other proxy, no certificate a browser would trust and no request from
+  another machine has been tried.
 
 Letters:
 

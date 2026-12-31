@@ -15,6 +15,14 @@ minor version may change commands, flags and stored formats.
 - `plink allow <ID>`: let an agent connect to a worker, including one that
   is running.
 - `plink grant pubkey`: print an owner key's public key again.
+- A grant per assistant at the door: `door key new --grant`,
+  `door pair --grant`, `door grant`, `door list`, and `door add` and
+  `door remove`, which let an assistant in or shut it out in one command.
+  One door can serve several workers.
+- The door makes a source wait after repeated wrong keys, tokens, pairing
+  codes or client secrets.
+- `docs/deploy.md` and `deploy/`: a setup that stays on, with systemd
+  units and a Caddyfile.
 - Times take units: `--ttl 10m`, `--brain-timeout 2h`, `--ttl 7d`.
 - `install.sh`, `scripts/demo.sh`, release binaries for Linux x86_64 and
   aarch64, and CI.

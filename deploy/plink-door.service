@@ -1,0 +1,22 @@
+# The door: MCP over HTTP on loopback, for the proxy in front of it.
+# Settings are in /etc/plink/door.env; see docs/deploy.md.
+[Unit]
+Description=plink door
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=plink
+StateDirectory=plink
+EnvironmentFile=/etc/plink/door.env
+ExecStart=/usr/local/bin/plink door run --dir /var/lib/plink/door \
+    --listen 127.0.0.1:8787 --public-url ${PLINK_PUBLIC_URL} $PLINK_REACH
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

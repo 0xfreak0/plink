@@ -2,6 +2,7 @@
 //! Biscuit grant. See `docs/design.md`.
 
 pub mod audit;
+pub mod backoff;
 pub mod brain;
 pub mod client;
 pub mod connect;
@@ -23,3 +24,8 @@ pub mod toolbox;
 pub const GRANT_META: &str = "plink/grant";
 /// `_meta` key under which the gate tells the wrapped server who is calling.
 pub const PEER_META: &str = "plink/peer";
+
+/// An invite is a ticket and a grant in one line: `plink:TICKET#GRANT`.
+pub fn split_invite(text: &str) -> Option<(&str, &str)> {
+    text.strip_prefix("plink:")?.split_once('#')
+}

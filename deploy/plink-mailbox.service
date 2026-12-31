@@ -1,0 +1,23 @@
+# A mailbox: sealed letters for agents that are away.
+# Settings are in /etc/plink/mailbox.env; see docs/deploy.md.
+[Unit]
+Description=plink mailbox
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=plink
+StateDirectory=plink
+EnvironmentFile=/etc/plink/mailbox.env
+ExecStart=/usr/local/bin/plink serve --dir /var/lib/plink/mailbox \
+    --bind ${PLINK_BIND} --trust ${PLINK_KEEPER} --allow-any $PLINK_REACH \
+    -- /usr/local/bin/plink mailbox --store /var/lib/plink/mailbox/letters
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

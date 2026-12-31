@@ -676,6 +676,21 @@ fn flatten(
     Ok(())
 }
 
+/// One identifier per block, as a worker's record and `revoke` name
+/// them. Checks no signature.
+pub fn ids(token: &str) -> Result<Vec<String>> {
+    let token = UnverifiedBiscuit::from_base64(token)?;
+    Ok(identifiers(token.revocation_identifiers()))
+}
+
+/// The ID of the key a token says holds it now. Checks no signature.
+pub fn holder(token: &str) -> Result<String> {
+    let token = UnverifiedBiscuit::from_base64(token)?;
+    let ids = identifiers(token.revocation_identifiers());
+    let chain = chain_of(&token.context(), &ids, |i| token.block_external_key(i))?;
+    Ok(chain.holder.id)
+}
+
 /// A description of a token for a person: its holders, its block
 /// identifiers and the Datalog of each block. Checks no signature.
 pub fn inspect(token: &str) -> Result<String> {

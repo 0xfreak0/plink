@@ -2,6 +2,7 @@
 //! a real gate and real tools behind. One test at the end runs the worker
 //! and the door as processes joined by iroh.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -23,6 +24,11 @@ const PLINK: &str = env!("CARGO_BIN_EXE_plink");
 
 struct World {
     dir: TempDir,
+    owner: PrivateKey,
+    /// The door's key, as workers know it.
+    door_id: String,
+    /// The workers the door can dial, by the name it dials them under.
+    gates: Arc<Mutex<HashMap<String, Arc<Gate>>>>,
     /// How many conversations the door has opened with the worker.
     dials: Arc<AtomicUsize>,
     /// The worker's side of the latest conversation.
@@ -40,6 +46,8 @@ struct Options<'a> {
     public_url: Option<&'a str>,
     /// How many of the first dials reach nobody and never return.
     stalled_dials: usize,
+    /// Whether the door holds a grant for labels with none of their own.
+    default_grant: bool,
 }
 
 impl Default for Options<'_> {
@@ -51,8 +59,35 @@ impl Default for Options<'_> {
             timeout: Duration::from_secs(30),
             public_url: None,
             stalled_dials: 0,
+            default_grant: true,
         }
     }
+}
+
+/// The name the door dials its usual worker under.
+const WORKER: &str = "w";
+
+fn open_gate(dir: &Path, name: &str, owner: &PrivateKey, brain: Option<String>) -> Arc<Gate> {
+    Gate::open(Config {
+        dir: dir.join(name),
+        worker: PrivateKey::new().public().to_bytes_hex(),
+        owners: vec![owner.public()],
+        server: vec![
+            PLINK.into(),
+            "toolbox".into(),
+            "--files".into(),
+            dir.join("files").display().to_string(),
+        ],
+        brain: brain.map(|script| vec!["sh".into(), "-c".into(), script]),
+        brain_timeout: Duration::from_secs(30),
+        max_result: plink::lines::MAX_RESULT,
+        max_request: plink::lines::MAX_REQUEST,
+        sandbox: plink::brain::Sandbox {
+            unsandboxed: true,
+            ..Default::default()
+        },
+    })
+    .unwrap()
 }
 
 impl World {
@@ -64,28 +99,8 @@ impl World {
 
         let owner = PrivateKey::new();
         let door_id = PrivateKey::new().public().to_bytes_hex();
-        let gate = Gate::open(Config {
-            dir: dir.path().join("worker"),
-            worker: PrivateKey::new().public().to_bytes_hex(),
-            owners: vec![owner.public()],
-            server: vec![
-                PLINK.into(),
-                "toolbox".into(),
-                "--files".into(),
-                files.display().to_string(),
-            ],
-            brain: options
-                .brain
-                .map(|script| vec!["sh".into(), "-c".into(), script]),
-            brain_timeout: Duration::from_secs(30),
-            max_result: plink::lines::MAX_RESULT,
-            max_request: plink::lines::MAX_REQUEST,
-            sandbox: plink::brain::Sandbox {
-                unsandboxed: true,
-                ..Default::default()
-            },
-        })
-        .unwrap();
+        let gate = open_gate(dir.path(), "worker", &owner, options.brain);
+        let gates = Arc::new(Mutex::new(HashMap::from([(WORKER.to_owned(), gate)])));
         let terms = Terms {
             tools: options.tools.iter().map(|t| t.to_string()).collect(),
             ..Terms::default()
@@ -99,10 +114,13 @@ impl World {
         let stalled = options.stalled_dials;
         let dial: Dial = {
             let (dials, session) = (dials.clone(), session.clone());
-            Arc::new(move || {
-                let (gate, door_id) = (gate.clone(), door_id.clone());
+            let (gates, door_id) = (gates.clone(), door_id.clone());
+            Arc::new(move |worker: &str| {
+                let gate = gates.lock().unwrap().get(worker).cloned();
+                let door_id = door_id.clone();
                 let (dials, session) = (dials.clone(), session.clone());
                 Box::pin(async move {
+                    let gate = gate.ok_or_else(|| anyhow::anyhow!("no such worker"))?;
                     if dials.fetch_add(1, Ordering::SeqCst) < stalled {
                         std::future::pending::<()>().await;
                     }
@@ -127,7 +145,8 @@ impl World {
         let key = door::new_key(&door_dir, "muse").unwrap();
         let config = door::Config {
             dir: door_dir,
-            grant,
+            worker: options.default_grant.then(|| WORKER.to_owned()),
+            grant: options.default_grant.then_some(grant),
             origins: options.origins.iter().map(|o| o.to_string()).collect(),
             timeout: options.timeout,
             max_result: plink::lines::MAX_RESULT,
@@ -142,6 +161,9 @@ impl World {
         let url = format!("http://{bound}{}", door::PATH);
         Self {
             dir,
+            owner,
+            door_id,
+            gates,
             dials,
             session,
             url,
@@ -159,21 +181,43 @@ impl World {
         self.url.trim_end_matches(door::PATH)
     }
 
-    /// What the door's own record holds, one entry per tool call.
-    fn asked(&self) -> Vec<Value> {
-        let text = fs::read_to_string(self.door_dir().join("asked.jsonl")).unwrap_or_default();
-        text.lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
-    }
-
     /// What the worker's gate recorded.
     fn record(&self) -> Vec<Value> {
-        let text =
-            fs::read_to_string(self.dir.path().join("worker/audit.jsonl")).unwrap_or_default();
-        text.lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
+        self.record_of("worker")
+    }
+
+    fn record_of(&self, worker: &str) -> Vec<Value> {
+        jsonl(&self.dir.path().join(worker).join("audit.jsonl"))
+    }
+
+    /// What the door wrote down.
+    fn asked(&self) -> Vec<Value> {
+        jsonl(&self.door_dir().join("asked.jsonl"))
+    }
+
+    /// A grant from the owner to the door, for these tools.
+    fn grant(&self, tools: &[&str]) -> String {
+        let terms = Terms {
+            tools: tools.iter().map(|t| t.to_string()).collect(),
+            ..Terms::default()
+        };
+        let holder = Holder::of_endpoint(&self.door_id).unwrap();
+        grant::issue(&self.owner, &holder, &terms).unwrap()
+    }
+
+    /// A key under `label`, which acts under a grant of its own.
+    fn key_with(&self, label: &str, grant: &str) -> String {
+        door::set_grant(&self.door_dir(), label, grant, &self.door_id).unwrap();
+        door::new_key(&self.door_dir(), label).unwrap()
+    }
+
+    /// One tool call as whoever holds `key`.
+    async fn call_as(&self, key: &str, tool: &str, arguments: Value) -> (StatusCode, Value) {
+        let params = json!({"name": tool, "arguments": arguments});
+        let response = self
+            .post_as(key, &request(7, "tools/call", params), &[])
+            .await;
+        (response.status(), response.json_value().await)
     }
 
     async fn post_as(&self, key: &str, body: &Value, headers: &[(&str, &str)]) -> Response {
@@ -215,6 +259,20 @@ impl World {
                 .to_owned(),
         )
     }
+}
+
+fn jsonl(path: &Path) -> Vec<Value> {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// The text a tool call came back with.
+fn text(body: &Value) -> &str {
+    body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
 }
 
 fn request(id: u64, method: &str, params: Value) -> Value {
@@ -290,12 +348,21 @@ async fn a_key_holder_calls_under_the_doors_grant_and_nobody_else_gets_in() {
             .starts_with("REFUSED")
     );
 
-    // The door's own record says which key asked.
-    let asked = fs::read_to_string(w.door_dir().join("asked.jsonl")).unwrap();
-    assert_eq!(asked.lines().count(), 3);
+    // The door's own record says which key asked, and that someone was
+    // turned away with a wrong one.
+    let asked = w.asked();
+    let (calls, turned_away): (Vec<_>, Vec<_>) = asked.iter().partition(|a| a["tool"].is_string());
+    assert_eq!(calls.len(), 3);
     assert!(
-        asked.lines().all(|l| l.contains(r#""key":"muse""#)),
-        "{asked}"
+        calls.iter().all(|a| a["key"] == "muse" && a["by"] == "key"),
+        "{asked:?}"
+    );
+    assert!(!turned_away.is_empty());
+    assert!(
+        turned_away
+            .iter()
+            .all(|a| a["refused"] == "wrong key or token" && a.get("key").is_none()),
+        "{asked:?}"
     );
 
     door::remove_key(&w.door_dir(), "muse").unwrap();
@@ -1258,6 +1325,663 @@ async fn a_door_without_a_public_address_has_no_sign_in() {
 }
 
 // ---------------------------------------------------------------------
+// A grant per label
+
+#[tokio::test]
+async fn two_assistants_hold_different_authority_and_neither_can_borrow_the_others() {
+    // The door's own grant covers echo; so does the one made for claude.
+    let w = World::new(Options::default()).await;
+    let (for_claude, for_gemini) = (w.grant(&["echo"]), w.grant(&["read_file"]));
+    let claude = w.key_with("claude", &for_claude);
+    let gemini = w.key_with("gemini", &for_gemini);
+    let notes = json!({"path": "notes.txt"});
+    let hi = json!({"text": "hi"});
+
+    let (_, body) = w.call_as(&claude, "echo", hi.clone()).await;
+    assert_eq!(text(&body), "hi");
+    let (_, body) = w.call_as(&claude, "read_file", notes.clone()).await;
+    assert!(text(&body).starts_with("REFUSED"), "{body}");
+    let (_, body) = w.call_as(&gemini, "read_file", notes.clone()).await;
+    assert_eq!(text(&body), "field notes\n");
+    let (_, body) = w.call_as(&gemini, "echo", hi.clone()).await;
+    assert!(text(&body).starts_with("REFUSED"), "{body}");
+
+    // Claude has seen gemini's grant somewhere and presents it as its
+    // own. The door puts claude's in its place.
+    let sneaky =
+        json!({"name": "read_file", "arguments": notes, "_meta": {"plink/grant": for_gemini}});
+    let response = w
+        .post_as(&claude, &request(7, "tools/call", sneaky), &[])
+        .await;
+    let body = response.json_value().await;
+    assert!(text(&body).starts_with("REFUSED"), "{body}");
+
+    // It was the worker that refused, and both records say whose call
+    // each was: the door's by label, the worker's by the grant's
+    // identifier, which the door's record carries too.
+    let last = |grant: &str| grant::ids(grant).unwrap().pop().unwrap();
+    let (asked, record) = (w.asked(), w.record());
+    assert_eq!((asked.len(), record.len()), (5, 5));
+    let labels: Vec<&str> = asked.iter().map(|a| a["key"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["claude", "claude", "gemini", "gemini", "claude"]);
+    assert!(asked.iter().all(|a| a["by"] == "key"));
+    assert_eq!(asked[0]["grant"], last(&for_claude).as_str());
+    assert_eq!(asked[2]["grant"], last(&for_gemini).as_str());
+    assert_eq!(asked[4]["grant"], last(&for_claude).as_str());
+    let decisions: Vec<&str> = record
+        .iter()
+        .map(|r| r["decision"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        decisions,
+        ["allowed", "refused", "allowed", "refused", "refused"]
+    );
+    assert_eq!(record[0]["grant"], json!([last(&for_claude)]));
+    assert_eq!(record[2]["grant"], json!([last(&for_gemini)]));
+
+    // What a person is shown: each label, how it gets in, and that
+    // identifier.
+    let listed = door::agents(&w.door_dir()).unwrap();
+    let shown: Vec<_> = listed
+        .iter()
+        .map(|a| (a.label.as_str(), a.key, a.paired, a.grant.clone()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("claude", true, false, Some(last(&for_claude))),
+            ("gemini", true, false, Some(last(&for_gemini))),
+            ("muse", true, false, None),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_label_with_nothing_to_act_under_is_refused_at_the_door() {
+    let w = World::new(Options {
+        default_grant: false,
+        ..Options::default()
+    })
+    .await;
+    let hi = json!({"text": "hi"});
+    let refused = async |why: &str| {
+        let (status, body) = w.call_as(&w.key, "echo", hi.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains(why), "{message}");
+    };
+
+    // A good key, and no grant anywhere for it.
+    refused("no grant").await;
+    // A grant, and no worker to present it to.
+    let grant = w.grant(&["echo"]);
+    door::set_grant(&w.door_dir(), "muse", &grant, &w.door_id).unwrap();
+    refused("no worker").await;
+    assert_eq!(w.dials.load(Ordering::SeqCst), 0, "nobody was dialled");
+    assert!(w.record().is_empty());
+    let asked = w.asked();
+    assert_eq!(asked.len(), 2);
+    assert!(
+        asked
+            .iter()
+            .all(|a| a["key"] == "muse" && a["refused"].is_string())
+    );
+
+    // An invite names both.
+    let invite = format!("plink:{WORKER}#{grant}");
+    door::set_grant(&w.door_dir(), "muse", &invite, &w.door_id).unwrap();
+    let (status, body) = w.call_as(&w.key, "echo", hi.clone()).await;
+    assert_eq!((status, text(&body)), (StatusCode::OK, "hi"));
+
+    // Taken away again, it is refused again, on the very next request.
+    assert!(door::clear_grant(&w.door_dir(), "muse").unwrap());
+    refused("no grant").await;
+    assert!(!door::clear_grant(&w.door_dir(), "muse").unwrap());
+}
+
+#[tokio::test]
+async fn a_labels_grant_can_be_changed_while_it_is_in_use() {
+    let w = World::new(Options::default()).await;
+    let wide = w.grant(&["echo", "read_file"]);
+    let key = w.key_with("claude", &wide);
+    let notes = json!({"path": "notes.txt"});
+
+    let (_, body) = w.call_as(&key, "read_file", notes.clone()).await;
+    assert_eq!(text(&body), "field notes\n");
+
+    // Narrowed by whoever holds it, with no key: the door's operator can
+    // cut a label down without going back to the owner.
+    let terms = Terms {
+        tools: vec!["echo".into()],
+        ..Terms::default()
+    };
+    let narrow = grant::narrow(&wide, &terms).unwrap();
+    door::set_grant(&w.door_dir(), "claude", &narrow, &w.door_id).unwrap();
+    let (_, body) = w.call_as(&key, "read_file", notes.clone()).await;
+    assert!(text(&body).starts_with("REFUSED"), "{body}");
+    let (_, body) = w.call_as(&key, "echo", json!({"text": "still here"})).await;
+    assert_eq!(text(&body), "still here");
+    assert_eq!(
+        w.dials.load(Ordering::SeqCst),
+        1,
+        "the same conversation throughout"
+    );
+    // The two copies are told apart in both records.
+    let (asked, record) = (w.asked(), w.record());
+    assert_ne!(asked[0]["grant"], asked[1]["grant"]);
+    assert_eq!(record[2]["grant"][1], asked[2]["grant"]);
+
+    // A label that can no longer get in keeps no grant: a key made under
+    // the same name later starts from the door's.
+    door::remove_key(&w.door_dir(), "claude").unwrap();
+    assert!(!door::clear_grant(&w.door_dir(), "claude").unwrap());
+    let again = door::new_key(&w.door_dir(), "claude").unwrap();
+    let (_, body) = w.call_as(&again, "read_file", notes).await;
+    assert!(
+        text(&body).starts_with("REFUSED"),
+        "the door's own grant is for echo: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_grant_the_door_could_never_use_is_turned_away_when_it_is_set() {
+    let w = World::new(Options::default()).await;
+    let dir = w.door_dir();
+    let terms = Terms {
+        tools: vec!["echo".into()],
+        ..Terms::default()
+    };
+    let someone = PrivateKey::new().public().to_bytes_hex();
+    let theirs = grant::issue(&w.owner, &Holder::of_endpoint(&someone).unwrap(), &terms).unwrap();
+
+    let held = door::set_grant(&dir, "claude", &theirs, &w.door_id).unwrap_err();
+    assert!(held.to_string().contains("held by"), "{held}");
+    let invite = format!("plink:{WORKER}#{theirs}");
+    assert!(door::set_grant(&dir, "claude", &invite, &w.door_id).is_err());
+    assert!(door::set_grant(&dir, "claude", "not a grant", &w.door_id).is_err());
+    // A label is a file name here.
+    for label in ["../door-keys", "a/b", "", "."] {
+        assert!(
+            door::set_grant(&dir, label, &w.grant(&["echo"]), &w.door_id).is_err(),
+            "{label:?}"
+        );
+        assert!(door::clear_grant(&dir, label).is_err(), "{label:?}");
+    }
+    assert!(dir.join("door-keys").exists(), "the keys are still there");
+    assert!(
+        door::agents(&dir)
+            .unwrap()
+            .iter()
+            .all(|a| a.grant.is_none())
+    );
+    assert!(!dir.join("door-grants/claude").exists());
+}
+
+#[tokio::test]
+async fn one_door_carries_each_label_to_the_worker_its_invite_names() {
+    let w = World::new(Options {
+        default_grant: false,
+        ..Options::default()
+    })
+    .await;
+    let second = open_gate(w.dir.path(), "second", &w.owner, None);
+    w.gates.lock().unwrap().insert("s".to_owned(), second);
+    let grant = w.grant(&["echo"]);
+    let here = w.key_with("here", &format!("plink:{WORKER}#{grant}"));
+    let there = w.key_with("there", &format!("plink:s#{grant}"));
+    let nowhere = w.key_with("nowhere", &format!("plink:gone#{grant}"));
+    let hi = json!({"text": "hi"});
+
+    for _ in 0..2 {
+        assert_eq!(text(&w.call_as(&here, "echo", hi.clone()).await.1), "hi");
+    }
+    assert_eq!(text(&w.call_as(&there, "echo", hi.clone()).await.1), "hi");
+    assert_eq!((w.record().len(), w.record_of("second").len()), (2, 1));
+    let (status, _) = w.call_as(&nowhere, "echo", hi.clone()).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+    // Pointed at the other worker, a label's next call goes there.
+    door::set_grant(
+        &w.door_dir(),
+        "here",
+        &format!("plink:s#{grant}"),
+        &w.door_id,
+    )
+    .unwrap();
+    assert_eq!(text(&w.call_as(&here, "echo", hi).await.1), "hi");
+    assert_eq!((w.record().len(), w.record_of("second").len()), (2, 2));
+    let shown = door::agents(&w.door_dir()).unwrap();
+    let workers: Vec<_> = shown
+        .iter()
+        .map(|a| (a.label.as_str(), a.worker.as_deref()))
+        .collect();
+    assert_eq!(
+        workers,
+        [
+            ("here", Some("s")),
+            ("muse", None),
+            ("nowhere", Some("gone")),
+            ("there", Some("s")),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_assistant_that_signed_in_acts_under_its_labels_grant() {
+    let w = World::signing_in().await;
+    let for_gemini = w.grant(&["read_file"]);
+    door::set_grant(&w.door_dir(), "gemini", &for_gemini, &w.door_id).unwrap();
+    let s = SignIn::new(&w, "none").await;
+    let (access, _) = s.tokens("gemini").await;
+
+    let (_, body) = w
+        .call_as(&access, "read_file", json!({"path": "notes.txt"}))
+        .await;
+    assert_eq!(text(&body), "field notes\n");
+    let (_, body) = w.call_as(&access, "echo", json!({"text": "hi"})).await;
+    assert!(text(&body).starts_with("REFUSED"), "{body}");
+    let asked = w.asked();
+    assert!(
+        asked
+            .iter()
+            .all(|a| a["key"] == "gemini" && a["by"] == "oauth")
+    );
+    let listed = door::agents(&w.door_dir()).unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|a| a.label == "gemini" && a.paired && !a.key && a.grant.is_some())
+    );
+
+    // Unpaired, it is out, and its grant goes with it.
+    assert_eq!(door::unpair(&w.door_dir(), "gemini").unwrap(), 1);
+    assert_eq!(echo_as(&w, &access).await, StatusCode::UNAUTHORIZED);
+    assert!(
+        door::agents(&w.door_dir())
+            .unwrap()
+            .iter()
+            .all(|a| a.label != "gemini")
+    );
+}
+
+// ---------------------------------------------------------------------
+// Wrong credentials
+
+const STRANGER: [(&str, &str); 1] = [("x-forwarded-for", "203.0.113.7")];
+const KNOWN: [(&str, &str); 1] = [("x-forwarded-for", "198.51.100.9")];
+
+#[tokio::test]
+async fn a_stranger_guessing_keys_is_made_to_wait_and_a_source_that_was_let_in_is_not() {
+    let w = World::new(Options::default()).await;
+    let list = request(1, "tools/list", json!({}));
+    let status = async |key: &str, from: &[(&str, &str)]| {
+        let response = w.post_as(key, &list, from).await;
+        let wait = response
+            .headers()
+            .get("retry-after")
+            .map(|v| v.to_str().unwrap().to_owned());
+        (response.status(), wait)
+    };
+    let unauthorized = (StatusCode::UNAUTHORIZED, None);
+    let wait = (StatusCode::TOO_MANY_REQUESTS, Some("1".to_owned()));
+
+    // The assistant's own source has been let in before.
+    assert_eq!(status(&w.key, &KNOWN).await.0, StatusCode::OK);
+
+    for _ in 0..=plink::backoff::FREE {
+        assert_eq!(status("plink_a-guess", &STRANGER).await, unauthorized);
+    }
+    // From here the stranger is not heard: not a guess, and not the right
+    // key either, since looking at it would be answering the guess.
+    assert_eq!(status("plink_a-guess", &STRANGER).await, wait);
+    assert_eq!(status(&w.key, &STRANGER).await, wait);
+    // What a client writes in the header itself is not where it is from.
+    let lying = [("x-forwarded-for", "198.51.100.9, 203.0.113.7")];
+    assert_eq!(status(&w.key, &lying).await, wait);
+
+    // Nobody else waits, and the source that was let in never will,
+    // whoever shares it and however badly they guess.
+    for _ in 0..30 {
+        assert_eq!(status("plink_a-guess", &KNOWN).await, unauthorized);
+    }
+    assert_eq!(status(&w.key, &KNOWN).await.0, StatusCode::OK);
+
+    // A request with no credential is how a client learns it needs one.
+    // It is not a guess.
+    let newcomer = [("x-forwarded-for", "203.0.113.50")];
+    for _ in 0..30 {
+        let bare = w
+            .http
+            .post(&w.url)
+            .header("x-forwarded-for", newcomer[0].1)
+            .body(list.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bare.status(), StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(status(&w.key, &newcomer).await.0, StatusCode::OK);
+
+    // With no proxy to say where a request is from, nobody is made to wait.
+    for _ in 0..30 {
+        assert_eq!(status("plink_a-guess", &[]).await, unauthorized);
+    }
+
+    // The wait ends, and the right key is then enough.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(status(&w.key, &STRANGER).await.0, StatusCode::OK);
+
+    // The door wrote down who was refused, and a flood as a count: some
+    // seventy wrong keys came to a handful of lines.
+    let refused: Vec<Value> = w
+        .asked()
+        .into_iter()
+        .filter(|a| a["refused"] == "wrong key or token")
+        .collect();
+    assert!((1..=4).contains(&refused.len()), "{refused:?}");
+    assert_eq!(refused[0]["from"], "203.0.113.7");
+    assert_eq!(refused[0]["failures"], 1);
+}
+
+#[tokio::test]
+async fn a_stranger_guessing_pairing_codes_is_made_to_wait() {
+    let w = World::signing_in().await;
+    let s = SignIn::new(&w, "none").await;
+    let url = s.authorize_url(&[]);
+    let real = w.pair("gemini");
+    let typed = async |code: &str, from: &[(&str, &str); 1]| {
+        let form = [("pairing", code), ("answer", "yes")];
+        let sent = s.http.post(&url).header(from[0].0, from[0].1).form(&form);
+        let response = sent.send().await.unwrap();
+        let moved = response.headers().contains_key("location");
+        (response.status(), moved)
+    };
+
+    for _ in 0..=plink::backoff::FREE {
+        let wrong = typed("00000-00000-00000-00000", &STRANGER).await;
+        assert_eq!(wrong, (StatusCode::OK, false));
+    }
+    // Even the real code is not looked at from there, so it is not used up.
+    let unheard = typed(&real, &STRANGER).await;
+    assert_eq!(unheard, (StatusCode::TOO_MANY_REQUESTS, false));
+    // The owner, at their own address, types it and is sent back.
+    assert_eq!(typed(&real, &KNOWN).await, (StatusCode::FOUND, true));
+    assert!(
+        w.asked()
+            .iter()
+            .any(|a| a["refused"] == "wrong pairing code")
+    );
+}
+
+/// The same through the command line and over iroh: a door that holds no
+/// grant of its own, two assistants each under an invite, and the owner
+/// cancelling one of them at the worker by the identifier `door list`
+/// shows.
+#[tokio::test]
+async fn the_owner_revokes_one_assistant_and_the_other_carries_on() {
+    let dir = TempDir::new().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let owner = plink(&["grant", "keygen", "--out", &path("owner.key")]);
+    let door_id = plink(&["id", "--dir", &path("door")]);
+    let (_worker, worker) = start(&[
+        "serve",
+        "--dir",
+        &path("worker"),
+        "--bind",
+        "127.0.0.1:0",
+        "--trust",
+        &owner,
+        "--allow",
+        &door_id,
+        "--",
+        PLINK,
+        "toolbox",
+    ]);
+    let (worker_id, ticket) = (
+        worker["id"].as_str().unwrap(),
+        worker["ticket"].as_str().unwrap(),
+    );
+    let issue = |to: &str, tool: &str| {
+        let key = path("owner.key");
+        plink(&[
+            "grant", "issue", "--key", &key, "--to", to, "--worker", worker_id, "--tool", tool,
+        ])
+    };
+    // Claude may echo. Gemini may do something else, so not echo.
+    fs::write(
+        path("claude.invite"),
+        format!("plink:{ticket}#{}", issue(&door_id, "echo")),
+    )
+    .unwrap();
+    fs::write(path("gemini.grant"), issue(&door_id, "read_file")).unwrap();
+    fs::write(path("other.grant"), issue(worker_id, "echo")).unwrap();
+
+    let new_key = |label: &str, grant: &str| {
+        let (door, grant) = (path("door"), path(grant));
+        Command::new(PLINK)
+            .args([
+                "door", "key", "new", label, "--dir", &door, "--grant", &grant,
+            ])
+            .output()
+            .unwrap()
+    };
+    let key_of =
+        |out: std::process::Output| String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    let claude = key_of(new_key("claude", "claude.invite"));
+    let gemini = key_of(new_key("gemini", "gemini.grant"));
+    // A grant made out to some other key: no key is made for it.
+    let wrong = new_key("mallory", "other.grant");
+    assert!(!wrong.status.success() && wrong.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("held by"));
+
+    let listed = plink(&["door", "list", "--dir", &path("door")]);
+    let rows: Vec<Vec<&str>> = listed.lines().map(|l| l.split('\t').collect()).collect();
+    assert_eq!(rows.len(), 2, "{listed}");
+    assert_eq!(
+        (rows[0][0], rows[0][1], rows[0][3]),
+        ("claude", "key", ticket)
+    );
+    assert_eq!(
+        (rows[1][0], rows[1][1], rows[1][3]),
+        ("gemini", "key", "the door's")
+    );
+    let claude_grant = rows[0][2];
+
+    // The door is given a worker for labels whose grant names none, and
+    // no grant: an assistant with no grant of its own gets nowhere.
+    let (_door, door) = start(&[
+        "door",
+        "run",
+        ticket,
+        "--dir",
+        &path("door"),
+        "--bind",
+        "127.0.0.1:0",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    let url = format!(
+        "http://{}{}",
+        door["listen"].as_str().unwrap(),
+        door["path"].as_str().unwrap()
+    );
+    let http = client();
+    let echo = |key: &str| {
+        let body = request(
+            1,
+            "tools/call",
+            json!({"name": "echo", "arguments": {"text": "hi"}}),
+        );
+        let sending = http
+            .post(&url)
+            .bearer_auth(key)
+            .body(body.to_string())
+            .send();
+        async move {
+            let response = sending.await.unwrap();
+            (response.status(), response.text().await.unwrap())
+        }
+    };
+    let said = |body: &str| {
+        let body: Value = serde_json::from_str(body).unwrap();
+        text(&body).to_owned()
+    };
+    assert_eq!(said(&echo(&claude).await.1), "hi");
+    assert!(said(&echo(&gemini).await.1).starts_with("REFUSED"));
+    let bare = plink(&["door", "key", "new", "bare", "--dir", &path("door")]);
+    assert_eq!(echo(&bare).await.0, StatusCode::FORBIDDEN);
+
+    // One command at the worker, and claude is out. Gemini's refusal is
+    // still the grant's own, not a cancelled one.
+    plink(&["grant", "revoke", claude_grant, "--dir", &path("worker")]);
+    let after = said(&echo(&claude).await.1);
+    assert!(after.contains("revoked"), "{after}");
+    let other = said(&echo(&gemini).await.1);
+    assert!(
+        other.starts_with("REFUSED") && !other.contains("revoked"),
+        "{other}"
+    );
+
+    // And one at the door: the label's grant is taken away.
+    plink(&["door", "grant", "claude", "--dir", &path("door")]);
+    assert_eq!(echo(&claude).await.0, StatusCode::FORBIDDEN);
+}
+
+/// Letting an assistant in and shutting it out, each in one command.
+#[tokio::test]
+async fn one_command_lets_an_assistant_in_and_one_shuts_it_out() {
+    let dir = TempDir::new().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let owner = plink(&["grant", "keygen", "--out", &path("owner.key")]);
+    let door_id = plink(&["id", "--dir", &path("door")]);
+    let (_worker, worker) = start(&[
+        "serve",
+        "--dir",
+        &path("worker"),
+        "--bind",
+        "127.0.0.1:0",
+        "--trust",
+        &owner,
+        "--allow",
+        &door_id,
+        "--",
+        PLINK,
+        "toolbox",
+    ]);
+    let ticket = worker["ticket"].as_str().unwrap();
+    let add = |label: &str, extra: &[&str]| {
+        let (door, key) = (path("door"), path("owner.key"));
+        let mut args = vec![
+            "door",
+            "add",
+            label,
+            ticket,
+            "--dir",
+            &door,
+            "--owner-key",
+            &key,
+        ];
+        args.extend(extra);
+        Command::new(PLINK).args(&args).output().unwrap()
+    };
+    let out = |o: &std::process::Output| {
+        String::from_utf8(o.stdout.clone())
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+
+    // No tools named is no grant: nothing is let in by default.
+    let bare = add("claude", &[]);
+    assert!(!bare.status.success() && bare.stdout.is_empty());
+    let claude = out(&add("claude", &["--tool", "echo"]));
+    assert!(claude.starts_with("plink_"), "{claude}");
+    // The same label again would hand its key's authority to a new grant.
+    let twice = add("claude", &["--tool", "echo", "--tool", "read_file"]);
+    assert!(!twice.status.success() && twice.stdout.is_empty());
+    // For OAuth, a pairing code comes out in place of a key.
+    let code = out(&add("gemini", &["--tool", "echo", "--oauth"]));
+    assert_eq!(code.split('-').count(), 4, "{code}");
+
+    // What was signed: this worker only, a month, a budget, no handing on.
+    let listed = plink(&["door", "list", "--dir", &path("door")]);
+    let row: Vec<&str> = listed.lines().next().unwrap().split('\t').collect();
+    assert_eq!((row[0], row[1], row[3]), ("claude", "key", ticket));
+    let kept = fs::read_to_string(dir.path().join("door/door-grants/claude")).unwrap();
+    let token = kept.trim().split_once('#').unwrap().1;
+    fs::write(path("claude.grant"), token).unwrap();
+    let rules = plink(&["grant", "inspect", "--grant", &path("claude.grant")]);
+    for needed in [
+        worker["id"].as_str().unwrap(),
+        "\"echo\"",
+        "time",
+        "bytes",
+        "handoffs",
+    ] {
+        assert!(rules.contains(needed), "{needed} in {rules}");
+    }
+
+    // The door needs to be told nothing: every label brings its worker.
+    let (_door, door) = start(&[
+        "door",
+        "run",
+        "--dir",
+        &path("door"),
+        "--bind",
+        "127.0.0.1:0",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    let url = format!(
+        "http://{}{}",
+        door["listen"].as_str().unwrap(),
+        door["path"].as_str().unwrap()
+    );
+    let http = client();
+    let call = |tool: &str| {
+        let arguments = json!({"text": "hi", "path": "notes.txt"});
+        let body = request(
+            1,
+            "tools/call",
+            json!({"name": tool, "arguments": arguments}),
+        );
+        let sending = http
+            .post(&url)
+            .bearer_auth(&claude)
+            .body(body.to_string())
+            .send();
+        async move {
+            let response = sending.await.unwrap();
+            (response.status(), response.text().await.unwrap())
+        }
+    };
+    let (status, body) = call("echo").await;
+    assert!(
+        status == StatusCode::OK && body.contains("\"hi\""),
+        "{body}"
+    );
+    assert!(call("read_file").await.1.contains("REFUSED"));
+
+    let gone = Command::new(PLINK)
+        .args(["door", "remove", "claude", "--dir", &path("door")])
+        .output()
+        .unwrap();
+    assert!(gone.status.success());
+    // It says which grant to cancel at the worker, should the door be doubted.
+    assert!(String::from_utf8_lossy(&gone.stderr).contains(row[2]));
+    assert_eq!(call("echo").await.0, StatusCode::UNAUTHORIZED);
+    assert!(!dir.path().join("door/door-grants/claude").exists());
+    // A pairing code not yet typed goes too.
+    plink(&["door", "remove", "gemini", "--dir", &path("door")]);
+    assert_eq!(plink(&["door", "list", "--dir", &path("door")]), "");
+    let again = Command::new(PLINK)
+        .args(["door", "remove", "gemini", "--dir", &path("door")])
+        .output()
+        .unwrap();
+    assert!(!again.status.success());
+}
+
+// ---------------------------------------------------------------------
 // What a review found
 
 #[tokio::test]
@@ -1460,11 +2184,11 @@ async fn a_key_and_a_pairing_of_one_name_are_two_callers() {
     assert_eq!(asked.len(), 3);
     assert!(asked.iter().all(|e| e["key"] == "gemini"), "{asked:?}");
     assert_eq!(
-        (&asked[0]["kind"], &asked[0]["client"]),
+        (&asked[0]["by"], &asked[0]["client"]),
         (&json!("key"), &Value::Null)
     );
     assert_eq!(
-        (&asked[1]["kind"], &asked[1]["client"]),
+        (&asked[1]["by"], &asked[1]["client"]),
         (&json!("oauth"), &json!(first.client_id))
     );
     assert_eq!(asked[2]["client"], second.client_id.as_str());

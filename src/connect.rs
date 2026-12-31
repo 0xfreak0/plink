@@ -13,13 +13,14 @@ use crate::lines::{MAX_REQUEST, read_line, too_long, write_line};
 use crate::{GRANT_META, strict};
 
 /// Puts the grant in a request's `_meta`, and notes a tool call in the
-/// caller's own record, under `who` when several callers share it.
-/// `false` if the request is shaped so that there is nowhere to put it.
+/// caller's own record, with `tags` saying whose call it was when several
+/// callers share the record. `false` if the request is shaped so that
+/// there is nowhere to put the grant.
 pub fn present(
     msg: &mut Map<String, Value>,
     grant: &str,
     asked: Option<&Audit>,
-    who: Option<&str>,
+    tags: &[(&str, Value)],
 ) -> bool {
     let call = msg.get("method").is_some_and(|m| m == "tools/call");
     let params = msg
@@ -37,8 +38,8 @@ pub fn present(
     meta.insert(GRANT_META.to_owned(), grant.into());
     if let Some(asked) = asked.filter(|_| call) {
         let mut entry = Map::new();
-        if let Some(who) = who {
-            entry.insert("key".into(), who.into());
+        for (name, value) in tags {
+            entry.insert((*name).to_owned(), value.clone());
         }
         entry.insert(
             "tool".into(),
@@ -60,7 +61,7 @@ fn with_grant(line: String, grant: &str, asked: Option<&Audit>) -> String {
         return line;
     };
     let request = msg.contains_key("method") && msg.contains_key("id");
-    if request && present(&mut msg, grant, asked, None) {
+    if request && present(&mut msg, grant, asked, &[]) {
         Value::Object(msg).to_string()
     } else {
         line
