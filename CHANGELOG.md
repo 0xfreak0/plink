@@ -16,6 +16,11 @@ minor version may change commands, flags and stored formats.
 - The README is shortened. Its reference sections moved to
   `docs/guide.md`, `docs/door.md` and `docs/limits.md`.
 
+### Fixed
+
+- `plink toolbox` refused every file on a system without `/proc`, macOS
+  among them.
+
 ## [0.1.1] - 2026-12-31
 
 No change to the program since 0.1.0.
