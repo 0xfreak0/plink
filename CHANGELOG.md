@@ -6,6 +6,18 @@ minor version may change commands, flags and stored formats.
 
 ## [Unreleased]
 
+### Fixed
+
+- The release workflow skips build attestation while the repository is
+  private. The 0.1.0 release was published by hand from the binaries the
+  workflow built, and has no attestation.
+
+## [0.1.0] - 2026-12-31
+
+The first release: the gate, grants, the mailbox, the HTTP door with
+bearer keys and OAuth, task delegation with files, and the model's
+sandbox. "Changed" and "Fixed" are relative to the prototype before it.
+
 ### Added
 
 - `plink share`: serve, admit one agent, sign its grant and print an
@@ -102,7 +114,5 @@ read or do what its grant did not allow.
 - A model answer over the limit was cut short or hung until the timeout.
 - Key files are created whole or not at all.
 
-## 0.1.0 (not released)
-
-The prototype: the gate, grants, the mailbox, the HTTP door with bearer
-keys and OAuth, task delegation with files, and the model's sandbox.
+[Unreleased]: https://github.com/0xfreak0/plink/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/0xfreak0/plink/releases/tag/v0.1.0
