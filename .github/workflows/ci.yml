@@ -46,8 +46,11 @@ jobs:
 
   macos:
     # plink is developed and tested on Linux. This job reports whether it
-    # still builds and passes on macOS without blocking a merge.
+    # still builds and passes on macOS without blocking a merge. It is
+    # skipped while the repository is private, where macOS minutes are
+    # billed at ten times the Linux rate.
     name: test (macOS, not required)
+    if: ${{ !github.event.repository.private }}
     runs-on: macos-latest
     continue-on-error: true
     steps:
