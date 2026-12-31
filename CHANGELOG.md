@@ -1,0 +1,90 @@
+# Changelog
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+Versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a
+minor version may change commands, flags and stored formats.
+
+## [Unreleased]
+
+### Added
+
+- `plink share`: serve, admit one agent, sign its grant and print an
+  invite, in one command.
+- `plink connect --print-config [NAME]`: print an entry for an MCP
+  client's configuration, with absolute paths.
+- `plink allow <ID>`: let an agent connect to a worker, including one that
+  is running.
+- `plink grant pubkey`: print an owner key's public key again.
+- Times take units: `--ttl 10m`, `--brain-timeout 2h`, `--ttl 7d`.
+- `install.sh`, `scripts/demo.sh`, release binaries for Linux x86_64 and
+  aarch64, and CI.
+- A worker listens on the port it used last, so tickets and invites
+  survive a restart.
+- A worker stops cleanly on SIGTERM as well as Ctrl-C: sessions, models
+  and task directories are cleaned up first.
+- Limits: 256 conversations per worker and 16 per caller; ten minutes for
+  the server behind the gate to answer; idle conversations are closed;
+  mailbox quotas per sender and in total; OAuth client registration is
+  rate-limited.
+
+### Changed
+
+- State is kept in `~/.local/state/plink` (or `$XDG_STATE_HOME/plink`) by
+  default, in place of `.plink` in the working directory. `--dir` and
+  `PLINK_DIR` work as before.
+- `plink serve` no longer requires `--trust` when the worker's directory
+  holds an `owner.key` made by `plink share`.
+- `grant revoke`, `allow`, `door pair`, `door unpair` and `door key
+  remove` refuse a directory that holds no agent, in place of creating it.
+- `grant revoke` accepts only a whole block identifier, in any letter case.
+- The server behind the gate starts when a conversation's first request is
+  allowed, not when the conversation opens.
+- A worker leaves letters that are not tasks in its mailbox.
+- A letter card carries a signed date. Cards published by an earlier build
+  are refused and must be published again.
+- A budget declared by a later block of a grant is counted under that
+  block.
+- Records, ledgers and state directories are created readable by their
+  owner only.
+- The model's standard error goes to the worker's log, bounded, in place
+  of the worker's terminal.
+
+### Fixed
+
+Found by a pre-release review. The first three let a caller or a model
+read or do what its grant did not allow.
+
+- A model could replace its `out/` directory with a symlink and have the
+  worker return files from any directory the worker could read.
+- A model inherited the worker's terminal.
+- A grant holder could charge, more than once per call, a budget declared
+  by another holder's block.
+- A tool argument named `content` that was not a list of MCP content
+  blocks was refused under every grant.
+- A peer with no grant could fill the worker's disk through the record,
+  hold a server process per stream, and send `notifications/initialized`
+  to the server behind the gate.
+- A model's child process could leave the process group and outlive the
+  task.
+- A file in `out/` was read whole before its size was checked.
+- The door's approval form was refused in a browser, because the page's
+  referrer policy made the browser send `Origin: null`.
+- OAuth: a `client_secret_basic` client that also sent `client_id` was
+  refused; a replayed refresh token left its successors valid; a code
+  issued before `unpair` could still be exchanged; registrations could
+  evict a client that was signing in; the issuer was not normalised.
+- The door forwarded a client's `notifications/cancelled` with the wrong
+  request number.
+- Mailbox: a leftover temporary file made every `collect` fail; a worker
+  discarded a batch of task letters before running them; cards and posts
+  to invented recipients were unbounded.
+- Calls with no deadline: a server that never answered, a mailbox that
+  never answered, and a pipelined burst of large requests could each hang
+  a conversation for good.
+- A model answer over the limit was cut short or hung until the timeout.
+- Key files are created whole or not at all.
+
+## 0.1.0 (not released)
+
+The prototype: the gate, grants, the mailbox, the HTTP door with bearer
+keys and OAuth, task delegation with files, and the model's sandbox.

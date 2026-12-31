@@ -610,3 +610,249 @@ fn a_prompt_and_a_picture_go_out_and_a_picture_comes_back() {
     );
     assert_eq!(replies[1]["result"]["content"][0]["text"], "after");
 }
+
+/// A worker started by `plink share`, and its ready line.
+struct Shared {
+    child: Child,
+    ready: Value,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn share(state: &Path, to: &str, limits: &[&str]) -> Shared {
+    let mut child = Command::new(PLINK)
+        .args(["share", "--to", to, "--dir"])
+        .arg(state)
+        .args(limits)
+        .args(["--", PLINK, "toolbox"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let ready = serde_json::from_str(&line).expect("a ready line");
+    Shared { child, ready }
+}
+
+/// Runs `plink connect` with an invite in place of a ticket and a grant.
+fn connect_invite(dir: &Path, invite: &str, requests: &[Value]) -> Output {
+    let mut child = Command::new(PLINK)
+        .args(["connect", invite, "--dir"])
+        .arg(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for request in requests {
+        writeln!(stdin, "{request}").unwrap();
+    }
+    drop(stdin);
+    let (done, wait) = mpsc::channel();
+    std::thread::spawn(move || done.send(child.wait_with_output()));
+    wait.recv_timeout(Duration::from_secs(60))
+        .expect("connect did not finish")
+        .unwrap()
+}
+
+#[test]
+fn share_is_one_command_and_its_invite_outlives_a_restart() {
+    let dir = TempDir::new().unwrap();
+    let caller_dir = dir.path().join("caller");
+    let caller = plink(&["id", "--dir", caller_dir.to_str().unwrap()]);
+    let state = dir.path().join("worker");
+
+    let first = share(&state, &caller, &["--tool", "echo", "--ttl", "10m"]);
+    let invite = first.ready["invite"].as_str().unwrap().to_owned();
+    let ticket = first.ready["ticket"].clone();
+    let out = connect_invite(
+        &caller_dir,
+        &invite,
+        &[call(1, "echo", json!({"text": "hi"}))],
+    );
+    assert_eq!(replies(&out)[0]["result"]["content"][0]["text"], "hi");
+
+    // The grant covers `echo` only, on this worker only.
+    let out = connect_invite(
+        &caller_dir,
+        &invite,
+        &[call(1, "read_file", json!({"path": "notes.txt"}))],
+    );
+    let refused = &replies(&out)[0]["result"];
+    assert_eq!(refused["isError"], true, "{refused}");
+
+    // A restart listens on the same port, so the invite a caller has kept,
+    // in an MCP client's configuration for one, still leads to the worker.
+    drop(first);
+    let second = share(&state, &caller, &["--tool", "echo", "--ttl", "10m"]);
+    assert_eq!(second.ready["ticket"], ticket);
+    let out = connect_invite(
+        &caller_dir,
+        &invite,
+        &[call(1, "echo", json!({"text": "again"}))],
+    );
+    assert_eq!(replies(&out)[0]["result"]["content"][0]["text"], "again");
+}
+
+#[test]
+fn share_grants_nothing_unless_a_tool_is_named() {
+    let dir = TempDir::new().unwrap();
+    let caller = plink(&["id", "--dir", dir.path().join("caller").to_str().unwrap()]);
+    let out = Command::new(PLINK)
+        .args(["share", "--to", &caller, "--dir"])
+        .arg(dir.path().join("worker"))
+        .args(["--", PLINK, "toolbox"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--tool"));
+}
+
+#[test]
+fn allow_lets_an_agent_into_a_worker_that_is_running() {
+    let s = setup();
+    let worker = serve(&s.dir.path().join("worker"), &s.owner, &[]);
+    let grant = s.grant(&s.caller, &worker.id, &["--tool", "echo"]);
+    let ask = [call(1, "echo", json!({"text": "hi"}))];
+    let caller_dir = s.dir.path().join("caller");
+
+    // Turned away, and told its own ID and what the worker's side must run.
+    let out = connect(&caller_dir, &worker.ticket, &grant, &ask);
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains(&format!("plink allow {}", s.caller)),
+        "{said}"
+    );
+
+    let state = s.dir.path().join("worker/state");
+    plink(&["allow", &s.caller, "--dir", state.to_str().unwrap()]);
+    let out = connect(&caller_dir, &worker.ticket, &grant, &ask);
+    assert_eq!(replies(&out)[0]["result"]["content"][0]["text"], "hi");
+}
+
+#[test]
+fn a_command_pointed_at_no_worker_fails_and_makes_no_directory() {
+    let dir = TempDir::new().unwrap();
+    let nowhere = dir.path().join("nowhere");
+    let id = "ab".repeat(64);
+    let agent = plink(&["id", "--dir", dir.path().join("agent").to_str().unwrap()]);
+    for args in [
+        vec!["grant", "revoke", id.as_str()],
+        vec!["allow", agent.as_str()],
+        vec!["door", "pair", "muse"],
+    ] {
+        let out = Command::new(PLINK)
+            .args(&args)
+            .arg("--dir")
+            .arg(&nowhere)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?} succeeded");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("give --dir"), "{args:?}: {said}");
+        assert!(!nowhere.exists(), "{args:?} made the directory");
+    }
+}
+
+#[test]
+fn revoke_refuses_an_identifier_that_could_never_match() {
+    let s = setup();
+    let worker = serve(&s.dir.path().join("worker"), &s.owner, &[&s.caller]);
+    let state = s.dir.path().join("worker/state");
+    for id in ["abcd", "", &"zz".repeat(64)] {
+        let out = Command::new(PLINK)
+            .args(["grant", "revoke", id, "--dir"])
+            .arg(&state)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{id:?} was taken");
+    }
+    drop(worker);
+}
+
+#[test]
+fn print_config_gives_an_mcp_client_absolute_paths() {
+    let s = setup();
+    let worker = serve(&s.dir.path().join("worker"), &s.owner, &[&s.caller]);
+    let grant = s.grant(&s.caller, &worker.id, &["--tool", "echo"]);
+    let out = Command::new(PLINK)
+        .current_dir(s.dir.path())
+        .args(["connect", &worker.ticket, "--dir", "caller", "--grant"])
+        .arg(grant.file_name().unwrap())
+        .args(["--print-config", "notes"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let config: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let entry = &config["mcpServers"]["notes"];
+    assert_eq!(entry["command"], PLINK);
+    let args: Vec<&str> = entry["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let dir = std::path::absolute(s.dir.path()).unwrap();
+    assert_eq!(
+        args,
+        [
+            "connect",
+            worker.ticket.as_str(),
+            "--dir",
+            dir.join("caller").to_str().unwrap(),
+            "--grant",
+            dir.join(grant.file_name().unwrap()).to_str().unwrap(),
+        ]
+    );
+
+    // The entry, run from another directory, is the same agent and works.
+    let mut child = Command::new(entry["command"].as_str().unwrap())
+        .current_dir("/")
+        .args(&args)
+        .args(["--bind", "127.0.0.1:0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        call(1, "echo", json!({"text": "hi"}))
+    )
+    .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(replies(&out)[0]["result"]["content"][0]["text"], "hi");
+}
+
+#[test]
+fn a_worker_told_to_stop_ends_cleanly() {
+    let s = setup();
+    let mut worker = serve(&s.dir.path().join("worker"), &s.owner, &[&s.caller]);
+    // SAFETY: the process is this test's own child, still running.
+    assert_eq!(
+        unsafe { libc::kill(worker.child.id() as i32, libc::SIGTERM) },
+        0
+    );
+    let (done, wait) = mpsc::channel();
+    let status = std::thread::scope(|scope| {
+        scope.spawn(|| done.send(worker.child.wait()));
+        wait.recv_timeout(Duration::from_secs(20))
+            .expect("the worker did not stop")
+            .unwrap()
+    });
+    assert!(status.success(), "{status}");
+}

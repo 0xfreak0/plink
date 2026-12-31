@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.91"
 license = "MIT"
 description = "MCP between agents over iroh, with every call checked against a Biscuit grant"
+repository = "https://github.com/0xfreak0/plink"
+readme = "README.md"
+keywords = ["mcp", "agents", "iroh", "biscuit", "capabilities"]
+categories = ["command-line-utilities", "network-programming", "authentication"]
 publish = false
 
 [dependencies]

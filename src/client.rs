@@ -1,6 +1,8 @@
 //! A small MCP caller for plink's own use: one tool call at a time over a
 //! byte stream, with the grant attached.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
@@ -8,12 +10,19 @@ use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use crate::GRANT_META;
 use crate::lines::{MAX_RESULT, read_line, write_line};
 
+/// How long `Remote::call` waits for an answer. Long enough for a task
+/// given to a worker's model; `call_within` takes a shorter wait.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(3600);
+
 pub struct Remote<R, W> {
     reader: BufReader<R>,
     writer: W,
     grant: Option<String>,
     next: u64,
     buf: Vec<u8>,
+    /// Set when a call was given up halfway through a line. What follows
+    /// on the stream can no longer be told apart, so nothing more is sent.
+    broken: bool,
 }
 
 impl<R, W> Remote<R, W>
@@ -28,11 +37,43 @@ where
             grant,
             next: 1,
             buf: Vec::new(),
+            broken: false,
         }
     }
 
-    /// Calls one tool and returns its result object.
+    /// Calls one tool and returns its result object. Gives up after
+    /// `CALL_TIMEOUT`.
     pub async fn call(&mut self, tool: &str, arguments: Value) -> Result<Value> {
+        self.call_within(CALL_TIMEOUT, tool, arguments).await
+    }
+
+    /// Calls one tool and returns its result object, waiting at most
+    /// `limit` for it. After a call that ran out of time this conversation
+    /// is of no more use: open another.
+    pub async fn call_within(
+        &mut self,
+        limit: Duration,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<Value> {
+        if self.broken {
+            bail!("an earlier call on this connection was given up; connect again");
+        }
+        // Until the answer is in, the stream may be halfway through a line.
+        self.broken = true;
+        let result = tokio::time::timeout(limit, self.exchange(tool, arguments))
+            .await
+            .with_context(|| {
+                format!(
+                    "no answer to {tool:?} within {} seconds; check that the other side is running, then try again",
+                    limit.as_secs_f32()
+                )
+            })?;
+        self.broken = false;
+        result
+    }
+
+    async fn exchange(&mut self, tool: &str, arguments: Value) -> Result<Value> {
         let id = self.next;
         self.next += 1;
         let mut meta = Map::new();

@@ -26,6 +26,17 @@ const MAX_DEPTH: usize = 16;
 /// Strings longer than this are not offered to checks; a limit on such an
 /// argument therefore refuses the call.
 const MAX_STRING: usize = 4096;
+/// Longest token the gate will read. A grant with every limit and
+/// several hand-offs comes to a few thousand characters.
+pub const MAX_TOKEN: usize = 32 << 10;
+/// Most blocks in one grant, so that checking one costs a bounded amount.
+const MAX_BLOCKS: usize = 32;
+/// Most budgets one grant may declare, over all its blocks.
+const MAX_BUDGETS: usize = 16;
+/// Stands in the facts for a `content` argument that is not a list of MCP
+/// content blocks. No limit on types can name it, so a tool whose content
+/// is limited refuses such an argument, and any other tool takes it.
+const UNREADABLE: &str = "not content blocks";
 
 /// Who may present a grant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,7 +260,8 @@ pub fn narrow(token: &str, terms: &Terms) -> Result<String> {
 /// `terms` as further limits.
 pub fn handoff(token: &str, current: &PrivateKey, to: &Holder, terms: &Terms) -> Result<String> {
     let token = UnverifiedBiscuit::from_base64(token)?;
-    let chain = chain_of(&token.context(), |i| token.block_external_key(i))?;
+    let ids = identifiers(token.revocation_identifiers());
+    let chain = chain_of(&token.context(), &ids, |i| token.block_external_key(i))?;
     ensure!(
         current.public().to_bytes_hex() == chain.holder.key,
         "this key does not hold the grant; its holder is {}",
@@ -264,18 +276,67 @@ pub fn handoff(token: &str, current: &PrivateKey, to: &Holder, terms: &Terms) ->
         .to_base64()?)
 }
 
+/// A budget of calls, and the block that declares it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Budget {
+    /// The name the block's check asks for.
+    pub id: String,
+    /// The identifier of the declaring block, which is what the budget
+    /// is counted under: no other block can spend it.
+    pub block: String,
+}
+
 struct Chain {
     holder: Holder,
     handoffs: u64,
-    budgets: Vec<String>,
+    budgets: Vec<Budget>,
+}
+
+fn identifiers(ids: Vec<Vec<u8>>) -> Vec<String> {
+    ids.iter().map(hex::encode).collect()
 }
 
 /// Walks the blocks' contexts: who holds the grant now, after how many
-/// hand-offs, and which budgets the blocks declare.
+/// hand-offs, and which budgets the blocks declare. `ids` are the blocks'
+/// identifiers, in order.
+///
+/// A block that needs no key can write anything in its note, so a budget
+/// is tied to the block declaring it and may be named once in a grant: a
+/// holder cannot charge a budget twice, or one declared somewhere else.
 fn chain_of(
     contexts: &[Option<String>],
+    ids: &[String],
     external_key: impl Fn(usize) -> Result<Option<PublicKey>, error::Token>,
 ) -> Result<Chain> {
+    ensure!(
+        contexts.len() <= MAX_BLOCKS,
+        "the grant has more than {MAX_BLOCKS} blocks"
+    );
+    let mut seen = BTreeSet::new();
+    let mut declared = |i: usize, budgets: Vec<String>| -> Result<Vec<Budget>> {
+        let block = ids
+            .get(i)
+            .with_context(|| format!("block {i} has no identifier"))?;
+        let mut out = Vec::new();
+        for id in budgets {
+            let plain = id.len() == 16
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            ensure!(plain, "block {i} declares a budget plink did not name");
+            ensure!(
+                seen.insert(id.clone()),
+                "block {i} declares a budget the grant already has"
+            );
+            ensure!(
+                seen.len() <= MAX_BUDGETS,
+                "the grant declares more than {MAX_BUDGETS} budgets"
+            );
+            let block = block.clone();
+            out.push(Budget { id, block });
+        }
+        Ok(out)
+    };
     let note = |i: usize| -> Result<Option<Note>> {
         let Some(text) = contexts.get(i).and_then(Option::as_ref) else {
             return Ok(None);
@@ -289,11 +350,11 @@ fn chain_of(
     let mut chain = Chain {
         holder: first.holder.context("the grant names no holder")?,
         handoffs: 0,
-        budgets: first.budgets,
+        budgets: declared(0, first.budgets)?,
     };
     for i in 1..contexts.len() {
         let Some(note) = note(i)? else { continue };
-        chain.budgets.extend(note.budgets);
+        chain.budgets.extend(declared(i, note.budgets)?);
         if let Some(next) = note.holder {
             let signer = external_key(i)?
                 .with_context(|| format!("block {i} names a holder but no holder signed it"))?;
@@ -325,7 +386,7 @@ pub struct Grant {
     pub holder: Holder,
     pub handoffs: u64,
     /// The budgets the grant's blocks declare.
-    pub budgets: Vec<String>,
+    pub budgets: Vec<Budget>,
     /// One identifier per block, for revocation and for the record.
     pub ids: Vec<String>,
 }
@@ -334,16 +395,16 @@ impl Grant {
     /// Checks the token's signatures against the owners this worker trusts,
     /// and its chain of holders.
     pub fn verify(token: &str, owners: &[PublicKey]) -> Result<Self> {
+        ensure!(
+            token.len() <= MAX_TOKEN,
+            "the grant is longer than {MAX_TOKEN} characters"
+        );
         let token = owners
             .iter()
             .find_map(|owner| Biscuit::from_base64(token, *owner).ok())
             .context("no owner this worker trusts signed the grant")?;
-        let chain = chain_of(&token.context(), |i| token.block_external_key(i))?;
-        let ids = token
-            .revocation_identifiers()
-            .iter()
-            .map(hex::encode)
-            .collect();
+        let ids = identifiers(token.revocation_identifiers());
+        let chain = chain_of(&token.context(), &ids, |i| token.block_external_key(i))?;
         Ok(Self {
             token,
             holder: chain.holder,
@@ -393,7 +454,12 @@ impl Grant {
         if call.tool.is_some() {
             let bytes = i64::try_from(written_len(call.arguments))?;
             a = a.fact(fact("bytes", vec![bytes.into()]))?;
-            for kind in content_types(call.arguments).map_err(|e| anyhow!(e))? {
+            // An argument named "content" is only MCP content blocks for
+            // a tool that says so. Where it is not, the grant is not the
+            // one to refuse the call, unless it limits that content.
+            let kinds = content_types(call.arguments)
+                .unwrap_or_else(|_| BTreeSet::from([UNREADABLE.to_owned()]));
+            for kind in kinds {
                 a = a.fact(fact("content_type", vec![kind.as_str().into()]))?;
             }
         }
@@ -409,7 +475,7 @@ impl Grant {
 }
 
 /// How long a value is when written out as JSON, without writing it.
-fn written_len(value: &Value) -> usize {
+pub(crate) fn written_len(value: &Value) -> usize {
     struct Count(usize);
     impl std::io::Write for Count {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -615,9 +681,9 @@ fn flatten(
 pub fn inspect(token: &str) -> Result<String> {
     let token = UnverifiedBiscuit::from_base64(token)?;
     let contexts = token.context();
-    let ids = token.revocation_identifiers();
+    let ids = identifiers(token.revocation_identifiers());
     let mut out = String::new();
-    match chain_of(&contexts, |i| token.block_external_key(i)) {
+    match chain_of(&contexts, &ids, |i| token.block_external_key(i)) {
         Ok(chain) => {
             writeln!(out, "holder:    {}", chain.holder.id)?;
             writeln!(out, "hand-offs: {}", chain.handoffs)?;
@@ -629,7 +695,7 @@ pub fn inspect(token: &str) -> Result<String> {
         writeln!(
             out,
             "\nblock {i}  id {}",
-            ids.get(i).map(hex::encode).unwrap_or_default()
+            ids.get(i).map(String::as_str).unwrap_or_default()
         )?;
         if let Some(key) = token.block_external_key(i)? {
             writeln!(out, "signed by {}", key.to_bytes_hex())?;
