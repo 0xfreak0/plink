@@ -1385,7 +1385,20 @@ async fn connect_command(args: Connect) -> Result<()> {
     let me = key.public();
     let asked = Audit::open(&args.home.dir.join("asked.jsonl"))?;
     let endpoint = net::endpoint(key, &reach, false).await?;
-    let (conn, send, recv) = net::dial(&endpoint, net::target(worker, &reach)?).await?;
+    // A worker may turn this agent away before a stream is open or after.
+    // Either way the agent is told what the worker's side has to run.
+    let turned_away = |reason: &str| {
+        anyhow!(
+            "the worker closed the connection: {reason}. This agent is {me}: on the worker, \
+             run `plink allow {me}`"
+        )
+    };
+    let (conn, send, recv) = net::dial(&endpoint, net::target(worker, &reach)?)
+        .await
+        .map_err(|e| match format!("{e:#}") {
+            why if why.contains("allow-list") => turned_away(&why),
+            _ => e,
+        })?;
     let done = connect::proxy(
         tokio::io::stdin(),
         tokio::io::stdout(),
@@ -1398,10 +1411,9 @@ async fn connect_command(args: Connect) -> Result<()> {
     .await;
     // Why the worker closed, when it said: for one, "not on the allow-list".
     let done = done.map_err(|e| match conn.close_reason() {
-        Some(reason) if reason.to_string().contains("allow-list") => anyhow!(
-            "the worker closed the connection: {reason}. This agent is {me}: on the worker, \
-             run `plink allow {me}`"
-        ),
+        Some(reason) if reason.to_string().contains("allow-list") => {
+            turned_away(&reason.to_string())
+        }
         Some(reason) => anyhow!("the worker closed the connection: {reason}"),
         None => e,
     });
