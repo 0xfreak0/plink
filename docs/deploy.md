@@ -195,8 +195,10 @@ again.
 
 ### Gemini
 
-Not verified. Google documents custom apps for personal
-accounts in the US, aged 18 or over.
+Verified up to the approval page: Google's servers read the door's
+metadata and registered a client, and the page opened in a browser. A
+completed sign-in and a tool call are not verified. Google documents
+custom apps for personal accounts in the US, aged 18 or over.
 
 1. `plink door add gemini <worker> ... --tool ... --oauth` prints a
    pairing code. It works once, for ten minutes; `plink door pair gemini`
@@ -288,7 +290,8 @@ With plink at `72059f1`, iroh-relay 1.7.0 and Caddy 2.11.9 on Ubuntu
 
 Not verified:
 
-- Gemini, Muse, or any assistant signing in by OAuth.
+- A sign-in by OAuth completed by Gemini, Muse or any other assistant.
+- Muse by any method.
 - The mailbox's unit.
 - A model as a worker's brain.
 - Any proxy other than Caddy.
