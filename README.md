@@ -115,7 +115,8 @@ From source, with Rust 1.91 or later:
 cargo install --locked --git https://github.com/0xfreak0/plink
 ```
 
-Linux is the tested platform. Windows is not supported.
+Linux is the tested platform. macOS is built and tested by a CI job
+that does not block merges. Windows is not supported.
 
 ## Documentation
 
