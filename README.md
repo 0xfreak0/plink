@@ -220,6 +220,11 @@ acts under the grant given to `door run` unless it has one of its own:
 | `plink door grant <label> <file>` | Sets or replaces the label's grant, from its next request |
 | `plink door grant <label>` | Removes it. The label falls back to the door's grant |
 | `plink door list` | Lists each label, how it gets in (`key`, `oauth`), the identifier of its grant, and its worker |
+| `plink door add <label> <worker> --owner-key <file> --tool <name>` | Signs a grant for that worker, stores it under the label, and prints a bearer key, or a pairing code with `--oauth`. Defaults: 30 days, 1000 calls, 4 MB a call, no handing on |
+| `plink door remove <label>` | Removes the label's key, pairing and grant, and prints the grant's identifier |
+
+Setting up a door that stays on, with systemd units, a Caddyfile and
+steps for each assistant: [`docs/deploy.md`](docs/deploy.md).
 
 - `<file>` holds a grant issued or narrowed to the door's ID, or an
   invite, which also names the worker. A grant held by another key is
@@ -397,6 +402,9 @@ Door:
   - counts one IPv6 /64 network as one source, and someone with a
     larger block has many.
 - Grants per label were run by automated tests only.
+- The setup in `docs/deploy.md` was rehearsed once on one machine with
+  loopback addresses. Its unit files have not run under systemd, and
+  nothing in it has run on a server with a public address.
 - Waiting after wrong keys was run by automated tests, where the test
   wrote the source address, and once by hand behind Caddy 2.11.9 with
   its own certificate, on one machine. Caddy replaced an

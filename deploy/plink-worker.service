@@ -1,0 +1,24 @@
+# A worker: one MCP server behind the gate.
+# Settings are in /etc/plink/worker.env; see docs/deploy.md.
+[Unit]
+Description=plink worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=plink
+StateDirectory=plink
+EnvironmentFile=/etc/plink/worker.env
+# ${NAME} is one word; $NAME is split at spaces.
+ExecStart=/usr/local/bin/plink serve --dir /var/lib/plink/worker \
+    --bind ${PLINK_BIND} --trust ${PLINK_OWNER} --allow ${PLINK_DOOR} \
+    $PLINK_REACH -- $PLINK_SERVER
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

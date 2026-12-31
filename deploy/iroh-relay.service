@@ -1,0 +1,19 @@
+# A relay of your own, for agents that cannot reach each other directly.
+# It listens on loopback; the proxy in front of it terminates TLS.
+[Unit]
+Description=iroh relay for plink
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=plink
+ExecStart=/usr/local/bin/iroh-relay --config-path /etc/plink/relay.toml
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

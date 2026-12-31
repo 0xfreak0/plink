@@ -197,6 +197,22 @@ pub fn remove_key(dir: &Path, label: &str) -> Result<()> {
     forget_grant_if_gone(dir, label)
 }
 
+/// Shuts `label` out altogether: its key, what it got by pairing, and
+/// its grant. Returns the identifier of the grant it had, for cancelling
+/// that at the worker as well.
+pub fn remove(dir: &Path, label: &str) -> Result<Option<String>> {
+    let Some(agent) = agents(dir)?.into_iter().find(|a| a.label == label) else {
+        bail!("there is no assistant called {label}");
+    };
+    if agent.key {
+        remove_key(dir, label)?;
+    }
+    // Also a pairing code that has not been used yet.
+    oauth::unpair(dir, label)?;
+    clear_grant(dir, label)?;
+    Ok(agent.grant)
+}
+
 /// Takes away what `label` got by pairing. Returns how many tokens went.
 pub fn unpair(dir: &Path, label: &str) -> Result<usize> {
     let gone = oauth::unpair(dir, label)?;

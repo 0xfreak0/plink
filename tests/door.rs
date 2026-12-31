@@ -1834,3 +1834,137 @@ async fn the_owner_revokes_one_assistant_and_the_other_carries_on() {
     plink(&["door", "grant", "claude", "--dir", &path("door")]);
     assert_eq!(echo(&claude).await.0, StatusCode::FORBIDDEN);
 }
+
+/// Letting an assistant in and shutting it out, each in one command.
+#[tokio::test]
+async fn one_command_lets_an_assistant_in_and_one_shuts_it_out() {
+    let dir = TempDir::new().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let owner = plink(&["grant", "keygen", "--out", &path("owner.key")]);
+    let door_id = plink(&["id", "--dir", &path("door")]);
+    let (_worker, worker) = start(&[
+        "serve",
+        "--dir",
+        &path("worker"),
+        "--bind",
+        "127.0.0.1:0",
+        "--trust",
+        &owner,
+        "--allow",
+        &door_id,
+        "--",
+        PLINK,
+        "toolbox",
+    ]);
+    let ticket = worker["ticket"].as_str().unwrap();
+    let add = |label: &str, extra: &[&str]| {
+        let (door, key) = (path("door"), path("owner.key"));
+        let mut args = vec![
+            "door",
+            "add",
+            label,
+            ticket,
+            "--dir",
+            &door,
+            "--owner-key",
+            &key,
+        ];
+        args.extend(extra);
+        Command::new(PLINK).args(&args).output().unwrap()
+    };
+    let out = |o: &std::process::Output| {
+        String::from_utf8(o.stdout.clone())
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+
+    // No tools named is no grant: nothing is let in by default.
+    let bare = add("claude", &[]);
+    assert!(!bare.status.success() && bare.stdout.is_empty());
+    let claude = out(&add("claude", &["--tool", "echo"]));
+    assert!(claude.starts_with("plink_"), "{claude}");
+    // The same label again would hand its key's authority to a new grant.
+    let twice = add("claude", &["--tool", "echo", "--tool", "read_file"]);
+    assert!(!twice.status.success() && twice.stdout.is_empty());
+    // For OAuth, a pairing code comes out in place of a key.
+    let code = out(&add("gemini", &["--tool", "echo", "--oauth"]));
+    assert_eq!(code.split('-').count(), 4, "{code}");
+
+    // What was signed: this worker only, a month, a budget, no handing on.
+    let listed = plink(&["door", "list", "--dir", &path("door")]);
+    let row: Vec<&str> = listed.lines().next().unwrap().split('\t').collect();
+    assert_eq!((row[0], row[1], row[3]), ("claude", "key", ticket));
+    let kept = fs::read_to_string(dir.path().join("door/door-grants/claude")).unwrap();
+    let token = kept.trim().split_once('#').unwrap().1;
+    fs::write(path("claude.grant"), token).unwrap();
+    let rules = plink(&["grant", "inspect", "--grant", &path("claude.grant")]);
+    for needed in [
+        worker["id"].as_str().unwrap(),
+        "\"echo\"",
+        "time",
+        "bytes",
+        "handoffs",
+    ] {
+        assert!(rules.contains(needed), "{needed} in {rules}");
+    }
+
+    // The door needs to be told nothing: every label brings its worker.
+    let (_door, door) = start(&[
+        "door",
+        "run",
+        "--dir",
+        &path("door"),
+        "--bind",
+        "127.0.0.1:0",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    let url = format!(
+        "http://{}{}",
+        door["listen"].as_str().unwrap(),
+        door["path"].as_str().unwrap()
+    );
+    let http = client();
+    let call = |tool: &str| {
+        let arguments = json!({"text": "hi", "path": "notes.txt"});
+        let body = request(
+            1,
+            "tools/call",
+            json!({"name": tool, "arguments": arguments}),
+        );
+        let sending = http
+            .post(&url)
+            .bearer_auth(&claude)
+            .body(body.to_string())
+            .send();
+        async move {
+            let response = sending.await.unwrap();
+            (response.status(), response.text().await.unwrap())
+        }
+    };
+    let (status, body) = call("echo").await;
+    assert!(
+        status == StatusCode::OK && body.contains("\"hi\""),
+        "{body}"
+    );
+    assert!(call("read_file").await.1.contains("REFUSED"));
+
+    let gone = Command::new(PLINK)
+        .args(["door", "remove", "claude", "--dir", &path("door")])
+        .output()
+        .unwrap();
+    assert!(gone.status.success());
+    // It says which grant to cancel at the worker, should the door be doubted.
+    assert!(String::from_utf8_lossy(&gone.stderr).contains(row[2]));
+    assert_eq!(call("echo").await.0, StatusCode::UNAUTHORIZED);
+    assert!(!dir.path().join("door/door-grants/claude").exists());
+    // A pairing code not yet typed goes too.
+    plink(&["door", "remove", "gemini", "--dir", &path("door")]);
+    assert_eq!(plink(&["door", "list", "--dir", &path("door")]), "");
+    let again = Command::new(PLINK)
+        .args(["door", "remove", "gemini", "--dir", &path("door")])
+        .output()
+        .unwrap();
+    assert!(!again.status.success());
+}
